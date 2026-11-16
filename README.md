@@ -15,7 +15,7 @@ It needs Python 3, git and the Codex CLI.
 
 - `/multimodel-review` starts the default panel: `terra:max opus:xhigh code:20 spare:2`. Fast mode is off unless you add `:fast`, because it draws more Codex usage.
 - `/multimodel-review astra:high fable sol:fast code:35` starts your own panel. Each reviewer is `name[:effort][:fast]`, and effort is low, medium, high, xhigh or max.
-- Reviewers: Codex terra, astra, sol and luna, and Claude opus, fable, sonnet and haiku. Fast mode is for the Codex models only.
+- Reviewers: Codex terra, astra, sol and luna, and Claude opus (Opus 5.5), fable (Fable 5.2), sonnet (Sonnet 5.5) and haiku (Haiku 5.5). Fast mode is for the Codex models only.
 - `code:<20-50>` caps the Code phase (default 20), and `spare:<2-6>` adds rounds for re-checks after a device test (default 2). Docs and Final get 2 rounds each. Each phase ends at its first clean round.
 - `/multimodel-review pick` opens a picker.
 - The session's context is most of a review's cost, so the session asks whether to hand the run to a fresh session right after it starts (unless the review is the session's first task) and every 8 rounds. In the desktop app, the fresh session shares the same checkout, branch and PR. The run's state is on disk, and `mmr.py handoff` writes the brief the fresh session starts from.
