@@ -1557,8 +1557,16 @@ def cmd_handoff(a):
         f"4. First check that your working folder is {s['repo']}. If it isn't, call EnterWorktree with that "
         "path before anything else, then check the folder and branch again. A hook blocks edits outside your "
         "own folder, and change_directory can't move a session that runs in its own worktree.",
-        "5. You own this run until it's done, including device or emulator checks, the squash, the push and "
-        "a PR: Ask the owner about them here. The session that started you does nothing more on the run.", "",
+        "5. Only if another session started you with this brief as your task (skip this step if you ran the "
+        "hand-off yourself and stayed, or work in a terminal): You own this run through its Done steps, "
+        "including device or emulator checks and the squash, so ask the owner about them here. Don't push, "
+        "open a PR or merge. The app links a PR only to the session that opens it, so those belong to the "
+        "session that started you. Once the squash question is answered, first tell the owner to continue in "
+        "that session. Then, as the last call of your turn, send it one message with "
+        "mcp__ccd_session_mgmt__send_message and session_id \"parent\": \"Review done: <rounds, open items, "
+        "squashed or not, last commit>. The push and the PR are yours.\" That session archives this one "
+        "later. If the owner asks for a push or PR here anyway, say once that the PR will show only in this "
+        "session, then do as they choose.", "",
         f"Run folder: {run}",
         f"Intent: {run / 'intent.md'}",
         settings_line(s),

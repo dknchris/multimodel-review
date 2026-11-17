@@ -823,9 +823,10 @@ def handoff_tests(tmp, env, intent):
           and "branch feature" in brief, "handoff writes a brief a fresh session can follow")
     check(f"check that your working folder is {state['repo']}" in brief and "call EnterWorktree with that path" in brief,
           "a session started in another worktree enters the review checkout before any work")
-    check("You own this run until it's done" in brief and "the squash, the push and a PR" in brief
-          and "The session that started you does nothing more on the run" in brief,
-          "the brief gives the review session every decision on the run")
+    check("You own this run through its Done steps" in brief and "Don't push, open a PR or merge" in brief
+          and 'mcp__ccd_session_mgmt__send_message and session_id "parent"' in brief and '"Review done:' in brief
+          and "as the last call of your turn" in brief and "That session archives this one" in brief,
+          "the brief ends the review session at the squash and hands the push and PR back")
     skill = (Path(MMR).resolve().parent.parent / "SKILL.md").read_text()
     handoff = skill.split("## Hand-off")[1].split("## Fixer rules")[0]
     check('`use_worktree: false`' in handoff and '`context: "fresh"`' in handoff
@@ -836,6 +837,18 @@ def handoff_tests(tmp, env, intent):
           "SKILL.md asks with buttons, never an offer card that drops settings")
     check("Ask the owner nothing about the run, and send the review session nothing" in handoff
           and "at most one line" in handoff, "the starting session stays out of a handed-off run")
+    check("Only if another session started you with this brief as your task (skip this step if you ran the "
+          "hand-off yourself and stayed" in brief, "the brief's last step binds only a session that was handed the run")
+    check(handoff.index("ask with buttons whether to push and open a PR") < handoff.index("archive the review session"),
+          "the review session is archived after the push step, once its turn has ended")
+    check("archive the review session (archive_session with its session id)" in handoff
+          and "so the PR is linked to this session" in handoff and "It doesn't share a PR" in handoff
+          and "checkout, branch and PR" not in skill,
+          "the starting session archives the review session, then pushes and opens the PR itself")
+    check("If a hand-off started this session too, don't push or archive" in handoff
+          and "If another session started this one with a hand-off brief, don't push, open a PR or merge"
+          in skill.split("## Done")[1],
+          "a review session never pushes, and a second one passes the message up")
     handoffs = json.loads((run / "run.json").read_text())["handoffs"]
     check([h["after_round"] for h in handoffs] == [2], "the hand-off is counted")
     out = mmr("status")[1]
