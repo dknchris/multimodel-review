@@ -24,7 +24,7 @@ PICKER_JS = "assets/picker.js"
 PICKER_TITLE = "Options for a new multi-model review: Reviewers with effort and fast mode for each, and review length."
 RUNS_HOME = Path(os.environ.get("MMR_RUNS_HOME", Path.home() / ".claude" / "multimodel-review"))
 
-MODELS = {"terra": "gpt-6.1-terra", "astra": "gpt-6-astra", "sol": "gpt-6.1-sol", "luna": "gpt-6-luna"}
+MODELS = {"terra": "gpt-6.1-terra", "astra": "gpt-6.2-astra", "sol": "gpt-6.2-sol", "luna": "gpt-6-luna"}
 # Claude reviewers run as the multimodel-reviewer Agent with this model. "claude" is the Opus reviewer of older runs.
 AGENT_MODEL = {"opus": "opus", "fable": "fable", "sonnet": "sonnet", "haiku": "haiku", "claude": "opus"}
 REVIEWERS = ["terra", "opus"]  # Default panel.

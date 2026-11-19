@@ -14,7 +14,7 @@ Independent reviewers read the same prompt at the same commit. This session is t
 ## Settings
 
 - Round caps: Code 20 to 50 (default 20; the picker's Standard, Long and Max are 20, 35 and 50), Docs 2, Final 2, plus 2 to 6 spare rounds for evidence rounds and a last-round docs fix (default 2). Hard stop: Their sum, 26 by default. Each phase ends at its first clean round, so the caps are ceilings. Up to 4 Code rounds are full sweeps, and they count toward the Code cap. Older runs keep their own caps and limit.
-- Reviewers: Terra (gpt-6.1-terra) and Opus (Opus 5.5) by default. Optional: Fable (Fable 5.2), Astra (gpt-6-astra), Sol (gpt-6.1-sol), Sonnet (Sonnet 5.5), Haiku (Haiku 5.5) and Luna (gpt-6-luna). The Fable reviewer is Fable 5.2 (`claude-fable-5-2`), not an earlier Fable: Claude reviewers run as Agents by model name, which the app resolves to its newest version. Runs started before this change call their Opus reviewer `claude`.
+- Reviewers: Terra (gpt-6.1-terra) and Opus (Opus 5.5) by default. Optional: Fable (Fable 5.2), Astra (gpt-6.2-astra), Sol (gpt-6.2-sol), Sonnet (Sonnet 5.5), Haiku (Haiku 5.5) and Luna (gpt-6-luna). The Fable reviewer is Fable 5.2 (`claude-fable-5-2`), not an earlier Fable: Claude reviewers run as Agents by model name, which the app resolves to its newest version. Runs started before this change call their Opus reviewer `claude`.
 - Effort is set for each reviewer, per run: low, medium, high, xhigh or max. Defaults: Codex max, Claude models xhigh.
 - Default panel: `terra:max opus:xhigh code:20 spare:2`.
 - Codex fast mode (priority tier) is set for each Codex reviewer, per run, and is off unless `:fast` is given, because it draws more Codex usage. It never applies to Claude models.
