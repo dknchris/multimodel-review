@@ -760,10 +760,10 @@ def sweep_tests(tmp, env, intent):
           and "| opus | 0 | 0 | 0 | 0 | 0 | 0 | 2 |" in report, "report counts old-code bugs and opus's passes")
 
 
-def handoff_tests(tmp, env, intent):
-    """A fresh session can take a run over between rounds: status names the next step, handoff writes the
-    brief, and close asks for a hand-off once handoff_rounds rounds ran since the last one."""
-    repo = tmp / "handoff"
+def status_tests(tmp, env, intent):
+    """status names the next step at every stage, so a session can pick a run up from disk, and nothing asks
+    for a hand-off."""
+    repo = tmp / "status"
     repo.mkdir()
     modes = Path(env["FAKE_MODE_FILE"])
 
@@ -795,83 +795,46 @@ def handoff_tests(tmp, env, intent):
     (repo / "a.txt").write_text("two\n")
     g("commit", "-qam", "two")
     code, out = mmr("init", "--base", "main", "--intent-file", str(intent))
-    check(code == 0 and "Hand-off: Unless this review is this session's first task" in out, "init offers a hand-off")
+    check(code == 0 and out.rstrip().endswith("Next: mmr.py next --phase code") and "and-off" not in out,
+          "init names the first round and asks for no hand-off")
     run = latest_run(repo, env)
     state = json.loads((run / "run.json").read_text())
-    check(state["handoff_rounds"] == 8 and state["handoffs"] == [], "new runs store the hand-off interval")
-    state["handoff_rounds"] = 2
-    (run / "run.json").write_text(json.dumps(state))
+    check("handoff_rounds" not in state and "handoffs" not in state, "new runs store no hand-off settings")
     check(mmr("status")[1].rstrip().endswith("Next: mmr.py next --phase code"), "status names the next step")
-    check(mmr("next", "--phase", "code")[0] == 0, "hand-off round 1")
-    code, out = mmr("handoff")
-    check(code == 1 and "Hand off only between rounds" in out, "no hand-off while a round is open")
+    check(mmr("next", "--phase", "code")[0] == 0, "status round 1")
     check("Next: Finish round 1: Start any reviewer" in mmr("status")[1], "status names an open round's step")
-    code, out = round_(1, "three")
-    check(code == 0 and "Hand-off" not in out, "no hand-off after one round")
-    check(mmr("next", "--phase", "code")[0] == 0, "hand-off round 2")
-    code, out = round_(2, "four")
-    check(code == 0 and "Hand-off due: 2 rounds ran since the last hand-off. Run mmr.py handoff" in out
-          and out.rstrip().endswith("Next: mmr.py next --phase code"), "close asks for a hand-off after 2 rounds")
-    check("Hand-off due: 2 rounds" in mmr("status")[1], "status shows the hand-off is due")
-    notes = tmp / "handoff-notes.md"
-    notes.write_text("The owner said to leave b.txt alone.\n")
-    code, out = mmr("handoff", "--notes", str(notes))
-    brief = (run / "handoff.md").read_text()
-    check(code == 0 and brief.strip() in out and "SKILL.md in full" in brief and f"--repo {state['repo']} status" in brief
-          and f"Run folder: {run}" in brief and "Next: mmr.py next --phase code" in brief
-          and "Last test command: make test" in brief and "leave b.txt alone" in brief
-          and "branch feature" in brief, "handoff writes a brief a fresh session can follow")
-    check(f"check that your working folder is {state['repo']}" in brief and "call EnterWorktree with that path" in brief,
-          "a session started in another worktree enters the review checkout before any work")
-    check("You own this run through its Done steps" in brief and "Don't push, open a PR or merge" in brief
-          and 'mcp__ccd_session_mgmt__send_message and session_id "parent"' in brief and '"Review done:' in brief
-          and "as the last call of your turn" in brief and "That session archives this one" in brief,
-          "the brief ends the review session at the squash and hands the push and PR back")
-    skill = (Path(MMR).resolve().parent.parent / "SKILL.md").read_text()
-    handoff = skill.split("## Hand-off")[1].split("## Fixer rules")[0]
-    check('`use_worktree: false`' in handoff and '`context: "fresh"`' in handoff
-          and '`initiation: "user_asked"`' in handoff and '`effort: "high"`' in handoff,
-          "SKILL.md starts the fresh session directly, in the same checkout, branch and PR")
-    check("Ask with buttons (AskUserQuestion)" in handoff and "Never use a session offer card" in handoff
-          and "call again without that one setting" in handoff,
-          "SKILL.md asks with buttons, never an offer card that drops settings")
-    check("Ask the owner nothing about the run, and send the review session nothing" in handoff
-          and "at most one line" in handoff, "the starting session stays out of a handed-off run")
-    check("Only if another session started you with this brief as your task (skip this step if you ran the "
-          "hand-off yourself and stayed" in brief, "the brief's last step binds only a session that was handed the run")
-    check(handoff.index("ask with buttons whether to push and open a PR") < handoff.index("archive the review session"),
-          "the review session is archived after the push step, once its turn has ended")
-    check("archive the review session (archive_session with its session id)" in handoff
-          and "so the PR is linked to this session" in handoff and "It doesn't share a PR" in handoff
-          and "checkout, branch and PR" not in skill,
-          "the starting session archives the review session, then pushes and opens the PR itself")
-    check("If a hand-off started this session too, don't push or archive" in handoff
-          and "If another session started this one with a hand-off brief, don't push, open a PR or merge"
-          in skill.split("## Done")[1],
-          "a review session never pushes, and a second one passes the message up")
-    handoffs = json.loads((run / "run.json").read_text())["handoffs"]
-    check([h["after_round"] for h in handoffs] == [2], "the hand-off is counted")
-    out = mmr("status")[1]
-    check("Hand-off due" not in out and f"Last hand-off brief: {run / 'handoff.md'}" in out,
-          "a hand-off resets the count, and status points to the brief")
-    check(mmr("next", "--phase", "code")[0] == 0, "hand-off round 3")
+    outs = [round_(1, "three")[1]]
+    for n, text in ((2, "four"), (3, "five"), (4, "six"), (5, "seven"), (6, "eight"), (7, "nine"), (8, "ten"),
+                    (9, "eleven")):
+        check(mmr("next", "--phase", "code")[0] == 0, f"status round {n}")
+        code, out = round_(n, text)
+        check(code == 0, f"status round {n} closes")
+        outs.append(out)
+    check(all("and-off" not in o for o in outs) and "and-off" not in mmr("status")[1],
+          "nine rounds in, close and status ask for no hand-off")
+    # A run saved while hand-offs existed still closes and reports as any other.
+    state = json.loads((run / "run.json").read_text())
+    state.update({"handoff_rounds": 2, "handoffs": [{"after_round": 0, "at": "2026-11-16T05:51:47Z"}]})
+    (run / "run.json").write_text(json.dumps(state))
+    (run / "handoff.md").write_text("Old brief.\n")
+    check(mmr("next", "--phase", "code")[0] == 0, "status round 10")
     modes.write_text("clean")
     mmr("codex", "--reviewer", "terra")
-    (run / "rounds" / "03" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
+    (run / "rounds" / "10" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
     mmr("claude-result", "--seconds", "1")
     code, out = mmr("close")
-    check(code == 0 and "Code converged" in out and "Hand-off" not in out, "no hand-off right after one")
-    check(f"Next: Cleanup, then write {run / 'cleanup.md'}" in mmr("status")[1], "status names Cleanup")
+    check(code == 0 and "Code converged" in out and "and-off" not in out, "an older run closes with no hand-off prompt")
+    out = mmr("status")[1]
+    check(f"Next: Cleanup, then write {run / 'cleanup.md'}" in out and "and-off" not in out, "status names Cleanup")
     (run / "cleanup.md").write_text("Nothing.\n")
     check("Next: mmr.py next --phase docs" in mmr("status")[1], "status names Docs")
-    mod = load_module()
-    check(mod.handoff_due({**state, "rounds": 9, "handoffs": []}) == 9
-          and mod.handoff_due({k: v for k, v in {**state, "rounds": 9}.items() if k != "handoff_rounds"}) == 0
-          and mod.handoff_due({**state, "rounds": 9, "stopped": "x"}) == 0, "older and stopped runs never ask")
+    code, out = mmr("handoff")
+    check(code != 0 and "invalid choice" in out, "there is no handoff command")
+    root = Path(MMR).resolve().parent.parent
+    check(all("and-off" not in (root / f).read_text() and "andoff" not in (root / f).read_text()
+              for f in ("SKILL.md", "README.md", "scripts/mmr.py")), "the skill, README and helper name no hand-off")
     mmr("stop", "--reason", "Done.")
     check(mmr("archive")[0] == 0, "archive")
-    code, out = mmr("handoff")
-    check(code == 1 and "finished" in out, "a finished run has nothing to hand off")
 
 
 def wake_and_docs_tests(tmp, env, intent):
@@ -1150,7 +1113,7 @@ def main():
     location_tests(tmp, env, intent)
     slice_tests(tmp, env, intent)
     sweep_tests(tmp, env, intent)
-    handoff_tests(tmp, env, intent)
+    status_tests(tmp, env, intent)
     wake_and_docs_tests(tmp, env, intent)
     legacy_findings_tests(tmp, env, intent)
 
