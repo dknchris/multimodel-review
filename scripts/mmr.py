@@ -44,10 +44,11 @@ CODEX = os.environ.get("MMR_CODEX_BIN", "codex")
 CAP_SECONDS = int(os.environ.get("MMR_CAP_SECONDS", "3600"))
 SILENCE_SECONDS = int(os.environ.get("MMR_SILENCE_SECONDS", "600"))
 TICK_SECONDS = int(os.environ.get("MMR_TICK_SECONDS", "60"))
-EXIT_CHECK_SECONDS = float(os.environ.get("MMR_EXIT_CHECK_SECONDS", "2"))  # Between readings: Has a runner exited?
-QUIET_SECONDS = int(os.environ.get("MMR_QUIET_SECONDS", "240"))
-MONITOR_CAP_SECONDS = int(os.environ.get("MMR_MONITOR_CAP_SECONDS", str(28 * 60)))
 MAX_ATTEMPTS = 2
+# A Codex usage limit isn't the reviewer's failure, so it doesn't use up the rerun. A pass that hits the limit
+# this many times is no longer rerun, so a session can't loop on it.
+MAX_LIMIT_FAILS = 3
+LIMIT_RE = re.compile(r"usage limit|rate limit|quota", re.I)
 CAPS = {"code": 20, "docs": 2, "final": 2}
 SPARE = 2  # Rounds on top of the phase caps, for evidence rounds after a device test.
 HARD_STOP = 26  # Default limit: 20 Code + 2 Docs + 2 Final + 2 spare.
@@ -90,12 +91,13 @@ ALLOWED = {
 TRIAGE_HEADER = ["reviewers", "sev", "loc", "status", "summary", "note"]
 FINDING_COLS = ["id", "round", "phase", "reviewers", "sev", "loc", "status", "summary", "note", "age", "tag"]
 ROUND_COLS = ["round", "phase", "phase_round", "scope", "commit", "fix_commit",
-              "clean", "accepted", "rejected", "open", "tests"]
+              "clean", "accepted", "rejected", "open", "tests", "known_failures"]
 # Reviewers are never held to a format. These only count findings, on a best-effort basis.
 SEVERITY_RE = re.compile(r"^\W*(?:\d+[.)]\W*)?(P[012])\b", re.I)
 LOCATION_RE = re.compile(r"[\w./()@+~-]+:\d+(?:-\d+)?")
 LOC_PARTS_RE = re.compile(r"([\w./()@+~-]+):(\d+)(?:-(\d+))?")
 CLEAN_RE = re.compile(r"\bno\s+(?:blocking\s+)?(?:issues|findings|problems)\b", re.I)
+NO_BLOCKING_RE = re.compile(r"\bno\s+blocking\s+issues\b", re.I)  # The answer the reviewer rules ask for.
 SENSITIVE_RE = re.compile(
     r"^\.env(\.(?!example$|sample$|template$).*)?$|\.(pem|key|p8|p12|pfx|keystore|jks|mobileprovision)$"
     r"|^id_(rsa|ed25519)|^credentials|^secrets?\.|^service-account.*\.json$", re.I)
@@ -126,10 +128,6 @@ def repo_root(repo):
     return Path(top)
 
 
-def old_runs_dir(top):
-    return Path(git(top, "rev-parse", "--absolute-git-dir")) / "multimodal-review"
-
-
 def runs_dir(top):
     """One folder per repo and worktree. A worktree's git dir sits inside the main
     checkout, where session guards refuse the Write tool, so runs live outside it."""
@@ -138,13 +136,13 @@ def runs_dir(top):
 
 
 def current_run(top):
-    """The latest run. Runs from before the move keep working where they are."""
-    for root in (runs_dir(top), old_runs_dir(top)):
-        pointer = root / "latest"
-        if pointer.exists():
-            run = root / pointer.read_text().strip()
-            if (run / "run.json").exists():
-                return run
+    """The latest run of this repo and worktree."""
+    root = runs_dir(top)
+    pointer = root / "latest"
+    if pointer.exists():
+        run = root / pointer.read_text().strip()
+        if (run / "run.json").exists():
+            return run
     return None
 
 
@@ -157,8 +155,37 @@ def max_rounds(s):
 
 
 def phase_cap(s, phase):
-    """A phase's cap, plus the one Docs round a last-round docs fix may take from the spare rounds."""
-    return caps(s)[phase] + (s.get("docs_extra", 0) if phase == "docs" else 0)
+    """A phase's cap. Docs adds the one round a last-round docs fix may take from the spare rounds, and Final
+    adds the rounds it had used when an evidence round reopened Code, so it can run again."""
+    return caps(s)[phase] + (s.get("docs_extra", 0) if phase == "docs" else
+                             s.get("final_base", 0) if phase == "final" else 0)
+
+
+def docs_extra_fits(s, n):
+    """Whether a fix in the last Docs round, round n, can have one more Docs round: once per run, and only
+    when Final still fits under the hard stop."""
+    return (not s.get("docs_extra") and n < max_rounds(s)
+            and max_rounds(s) - n >= 1 + phase_cap(s, "final") - s["phase_rounds"]["final"])
+
+
+def result(s):
+    """The run's outcome in one line, read from its phases, so no report says Converged with a phase left."""
+    if s["stopped"]:
+        return s["stopped"]
+    left = [f"{k.capitalize()} {v}" for k, v in s["phases"].items() if v not in ("converged", "ended")]
+    if left:
+        return "Not finished: " + ", ".join(left)
+    return "Converged" + ("; Docs ended with findings left" if s["phases"]["docs"] == "ended" else "")
+
+
+def is_ancestor(top, old, new):
+    return subprocess.run(["git", "-C", str(top), "merge-base", "--is-ancestor", old, new], capture_output=True,
+                          timeout=60, stdin=subprocess.DEVNULL).returncode == 0
+
+
+def merges_since_start(top, s, head="HEAD"):
+    """Merge commits made on the branch since the review started. They bring other work into the range."""
+    return git(top, "rev-list", "--merges", f"{s['start_head']}..{head}", check=False).split()
 
 
 def caps(s):
@@ -188,12 +215,6 @@ def settings_line(s):
     spare = max_rounds(s) - sum(c.values())
     return (f"Settings: Reviewers {', '.join(names)}; round limit {max_rounds(s)} "
             f"(Code {c['code']}, Docs {c['docs']}, Final {c['final']}" + (f", Spare {spare})" if spare >= 0 else ")"))
-
-
-def old_location_note(top, run):
-    if run.parent != runs_dir(top):
-        print("Old location: Run `mmr.py migrate` once every reviewer has finished, "
-              "so the Write tool can reach this folder.")
 
 
 def write_json(path, data):
@@ -408,7 +429,9 @@ def parse_final(text):
     """Return (ok, findings, problems). Each finding is (sev, loc).
 
     Only an empty answer is invalid, because a rerun costs far more than an odd format.
-    An answer with no severity tags counts as one finding, so the fixer has to read it.
+    An answer with no severity tags is clean when its first or last line is the answer the rules ask for,
+    "NO BLOCKING ISSUES.", at any length, or when it is short and opens by saying it found nothing.
+    Otherwise it counts as one finding, so the fixer has to read it.
     """
     body = text.strip()
     if not body:
@@ -421,7 +444,10 @@ def parse_final(text):
             findings.append((m.group(1).upper(), loc.group(0) if loc else ""))
     if findings:
         return True, findings, []
-    if len(body) <= 300 and CLEAN_RE.search(body.splitlines()[0]):
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    if NO_BLOCKING_RE.search(lines[0]) or NO_BLOCKING_RE.search(lines[-1]):
+        return True, [], []
+    if len(body) <= 300 and CLEAN_RE.search(lines[0]):
         return True, [], []
     return True, [("P?", "")], []
 
@@ -450,9 +476,13 @@ def next_attempt_allowed(rd, who):
         die(f"{who} already has a valid result for this round.")
     if done and done[-1]["status"] in ("timeout", "stalled"):
         die(f"{who} hung ({done[-1]['status']}). Do not rerun with the same wait: stop and report.", 4)
-    if len(done) >= MAX_ATTEMPTS:
-        die(f"{who} failed {len(done)} times. Rerun limit reached: stop and report.", 4)
-    return len(done) + 1
+    counted = [m for m in done if m["status"] != "limit"]
+    if len(counted) >= MAX_ATTEMPTS:
+        die(f"{who} failed {len(counted)} times. Rerun limit reached: stop and report.", 4)
+    if len(done) - len(counted) >= MAX_LIMIT_FAILS:
+        die(f"{who} hit the Codex usage limit {len(done) - len(counted)} times on this pass. Don't rerun it "
+            "again: Tell the owner when the limit resets, and ask whether to wait or stop.", 4)
+    return len(done) + 1  # Every attempt keeps its own files, counted or not.
 
 
 def finish_attempt(rd, who, n, status, final_path, extra):
@@ -468,6 +498,8 @@ def finish_attempt(rd, who, n, status, final_path, extra):
     print(f"{label(who, rd)} attempt {n}: {status}; {len(findings)} finding(s).", flush=True)
     for problem in problems[:5]:
         print(f"  {problem}")
+    if extra.get("error"):
+        print(f"  Codex said: {extra['error']}", flush=True)
     sys.exit(0 if status == "ok" else 1)
 
 
@@ -665,11 +697,13 @@ def cmd_init(a):
         branch = created
     snapshot = None
     if dirty:
-        git(top, "add", "-A", "--", ".", *[f":(exclude){p}" for p in left_out])
+        # Commit by path: A left-out file the owner had already staged stays staged and out of the snapshot.
+        paths = ["--", ".", *[f":(exclude){p}" for p in left_out]]
+        git(top, "add", "-A", *paths)
         message = ["-m", "WIP multimodel-review snapshot"]
         if a.trailer:
             message += ["-m", a.trailer]
-        git(top, "commit", "-q", *message, timeout=300)
+        git(top, "commit", "-q", *message, *paths, timeout=300)
         snapshot = git(top, "rev-parse", "HEAD")
         print(f"Saved {len(dirty)} uncommitted path(s) as WIP snapshot {snapshot[:12]}.")
     require_clean(top, left_out)
@@ -889,23 +923,43 @@ def cmd_next(a):
             die("Evidence rounds run only after Code converges.")
         if not a.note:
             die("Pass --note with what the run showed and what changed.")
+    note = a.note
+    if a.note_file:
+        note = "\n\n".join(filter(None, [note, Path(a.note_file).read_text().strip()]))
     if s["rounds"] >= max_rounds(s):
         die(f"Hard stop: {max_rounds(s)} rounds used. Stop and report.", 3)
     if phase in caps(s) and s["phase_rounds"][phase] >= phase_cap(s, phase):
         die(f"{phase.capitalize()} cap reached ({phase_cap(s, phase)} rounds). Stop and report.", 3)
     require_clean(top, s.get("left_out", []))
     head = git(top, "rev-parse", "HEAD")
+    # The range must still be this review's own commits. A rebase drops the reviewed commits, and a merge
+    # brings other work in, so neither goes to the reviewers unseen.
+    if not is_ancestor(top, s["start_head"], head):
+        die("The branch no longer holds the commit this review started from, so it was rebased or reset. "
+            "Reviewers would read a different range. Ask the owner, then stop this run (mmr.py stop) and "
+            "start a new one (mmr.py init --new).", 6)
+    merges = merges_since_start(top, s, head)
+    fresh = [m for m in merges if m not in s.get("merges_ok", [])]
+    if fresh and not a.allow_merges:
+        die(f"{len(fresh)} merge commit(s) since the review started bring other work into the review range: "
+            f"{', '.join(m[:12] for m in fresh)}. Ask the owner: Review it as part of this run "
+            "(pass --allow-merges) or start a new run on the merged branch (mmr.py stop, then init --new).", 6)
+    s["merges_ok"] = merges
     n = s["rounds"] + 1
     pr = s["phase_rounds"][phase] + 1
     why = ""
+    # Final starts over after an evidence round reopened Code.
+    first_final = phase == "final" and pr - s.get("final_base", 0) == 1
     if phase == "code":
         scope, why = code_scope(run, s)
-    elif phase in ("docs", "final"):
+    elif phase == "docs":
         scope = "full" if pr == 1 else "delta"
+    elif phase == "final":
+        scope = "full" if first_final else "delta"
     else:
         scope = "delta"
     start = s["base_commit"] if scope == "full" else s["last_reviewed"]
-    if phase == "final" and pr == 1 and s.get("final_check") and sweeps_before(run):
+    if first_final and s.get("final_check") and sweeps_before(run):
         # Final is a check: The code written since the last full sweep, plus its effects on callers.
         scope, start = "since-sweep", sweeps_before(run)[-1]["commit"]
         if start == head:
@@ -927,7 +981,7 @@ def cmd_next(a):
              if f["status"] == "accepted" and int(f["round"]) == n - 1]
     ledger = [f"- {f['id']} {f['loc']}: {f['note']}" for f in findings if f["status"] == "rejected"]
     sev_label = "/".join(sorted(ALLOWED[phase]))
-    cap = f" of {caps(s)[phase]}" if phase in caps(s) else ""
+    cap = f" of {phase_cap(s, phase)}" if phase in caps(s) else ""
 
     def prompt(diff_file, this_round, extra=()):
         parts = [
@@ -941,8 +995,9 @@ def cmd_next(a):
             "## Intent", "", (run / "intent.md").read_text().strip(), "",
             "## This round", "", this_round, "",
         ]
-        if a.note:
-            parts += ["## New evidence", "", a.note, ""]
+        if note:
+            parts += ["## New evidence" if phase == "evidence" else "## Test and device results from the fixer",
+                      "", note, ""]
         parts += [
             RULES_FILE.read_text().strip(), "",
             "## Fixes since the last round", "", "\n".join(fixes) or "None.", "",
@@ -1038,6 +1093,13 @@ def cmd_next(a):
     save(run, s)
     print(f"Round {n}: {phase} phase round {pr}, {scope} range {start[:12]}..{head[:12]}"
           + (f". {why}." if why else ""))
+    if n >= max_rounds(s) or (phase in caps(s) and pr >= phase_cap(s, phase)
+                              and not (phase == "docs" and docs_extra_fits(s, n))):
+        print("Last allowed round: " + (
+            "A docs fix made here gets no re-review. `close` takes it, and the report lists it as unchecked."
+            if phase == "docs" else
+            "`close` takes no fix here, because no round would re-review it. Triage before you edit, and mark "
+            "what you would have fixed `open`."))
     if names:
         print(f"Split: The {kb(nbytes(diff))} KB diff is {len(names)} slices of at most {kb(split['max'])} KB, "
               "plus a cross-file pass. " + (
@@ -1056,8 +1118,7 @@ def cmd_next(a):
             continue
         mine = [pd.name for pd in pass_dirs(rd, who)] if names else []
         if who in MODELS and names:
-            print(f"Codex {who}: `mmr.py codex --reviewer {who}` runs all {len(mine)} passes at once, "
-                  f"and `mmr.py monitor --reviewer {who}` watches them all.")
+            print(f"Codex {who}: `mmr.py codex --reviewer {who}` runs all {len(mine)} passes at once.")
         if who in AGENT_MODEL:
             for name in mine or [None]:
                 if name:
@@ -1066,7 +1127,21 @@ def cmd_next(a):
                 else:
                     print(f"Claude Agent {who}: model {AGENT_MODEL[who]}, effort {effort_for(s, who)}, "
                           f"answer file {rd / (who + '.answer.md')}")
-    old_location_note(repo_root(a.repo), run)
+
+
+def failure_message(log):
+    """What Codex said when a turn failed, from the end of its event log. A usage limit names its reset time."""
+    if not log.exists():
+        return ""
+    for line in log.read_text(errors="replace").splitlines()[::-1][:60]:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") in ("turn.failed", "error"):
+            err = event.get("error")
+            return str((err.get("message") if isinstance(err, dict) else err) or event.get("message") or "")
+    return ""
 
 
 def cmd_codex(a):
@@ -1108,6 +1183,7 @@ def cmd_codex(a):
         signal.signal(signal.SIGTERM, stop_child)
         # Monotonic time, so a sleeping laptop doesn't look like a silent reviewer.
         last_size, last_change = -1, time.monotonic()
+        read_at = began
         while True:
             try:
                 rc = proc.wait(timeout=2)
@@ -1116,6 +1192,12 @@ def cmd_codex(a):
                 size = log.stat().st_size + err.stat().st_size
                 if size != last_size:
                     last_size, last_change = size, time.monotonic()
+                if time.monotonic() - read_at >= TICK_SECONDS:
+                    # One reading a minute, for anyone who wants to see how a pass went.
+                    read_at = time.monotonic()
+                    with open(rd / f"{who}.a{attempt}.monitor.log", "a") as fh:
+                        fh.write(f"{now()} bytes={size} quiet={int(read_at - last_change)}s "
+                                 f"elapsed={int(read_at - began)}s\n")
                 if time.monotonic() - began >= CAP_SECONDS:
                     status = "timeout"
                 elif time.monotonic() - last_change >= SILENCE_SECONDS:
@@ -1124,8 +1206,10 @@ def cmd_codex(a):
                     stop_child()
                     rc = proc.wait()
                     break
+    error = ""
     if status is None and rc != 0 and not (final.exists() and final.read_text().strip()):
-        status = "crash"
+        error = failure_message(log)
+        status = "limit" if LIMIT_RE.search(error) else "crash"
     thread_id = ""
     if log.exists():
         with open(log) as fh:
@@ -1136,14 +1220,15 @@ def cmd_codex(a):
             pass
     finish_attempt(rd, who, attempt, status, final, {
         "model": MODELS[who], "effort": effort_for(s, who), "exit_code": rc, "thread_id": thread_id,
-        "seconds": round(time.monotonic() - began, 1), "ended_at": now(),
+        "seconds": round(time.monotonic() - began, 1), "ended_at": now(), **({"error": error[:400]} if error else {}),
     })
 
 
 def codex_all_slices(a, rd, who):
     """Run one Codex pass per slice of a split round, all at once. Each pass is a normal runner with
     its own PID, logs and limits; reruns name their slice."""
-    todo = [pd.name for pd in pass_dirs(rd, who) if reviewer_status(pd, who) == "not started"]
+    # Passes that never started, and those a usage limit stopped: The limit often hits many slices at once.
+    todo = [pd.name for pd in pass_dirs(rd, who) if reviewer_status(pd, who) in ("not started", "limit")]
     if not todo:
         die("Every slice has a run already. Rerun one slice with --slice <name>.")
     cmd = [sys.executable, str(Path(__file__).resolve()), "--repo", a.repo, "codex", "--reviewer", who,
@@ -1161,100 +1246,10 @@ def codex_all_slices(a, rd, who):
     sys.exit(0 if not any(codes) else 1)
 
 
-def pid_alive(pid):
-    r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
-                       timeout=10, stdin=subprocess.DEVNULL)
-    stat = r.stdout.strip()
-    return bool(stat) and not stat.startswith("Z")
-
-
-def wait_for_exit(watch, seconds):
-    """Sleep until the next reading, but return as soon as a watched runner exits. The FINISHED line then
-    lands within seconds of the runner's own completion notice, in the same turn, instead of waking the
-    session a second time up to a reading later."""
-    end = time.time() + seconds
-    while time.time() < end:
-        time.sleep(max(0, min(EXIT_CHECK_SECONDS, end - time.time())))
-        if any(not pid_alive(w["pid"]) for w in watch):
-            return
-
-
 def cmd_monitor(a):
-    """One line per failure or quiet stretch at once; FINISHED lines together once every watched pass has
-    ended, so a split round wakes the session once. Finished means the PID exited."""
-    run, s = load(a.repo)
-    n = s["open_round"] or die("No open round.")
-    who = a.reviewer
-    rd = round_dir(run, n)
-    # A split round's monitor watches every slice unless one is named, one line per event.
-    dirs = [part_dir(rd, a.slice)] if a.slice or not part_names(rd) else pass_dirs(rd, who)
-    watch, failed = [], False
-    deadline = time.time() + 30
-    while True:
-        found = {}
-        for pd in dirs:
-            pids = sorted(pd.glob(f"{who}.a*.pid"), key=lambda p: p.stat().st_mtime)
-            if pids:
-                found[pd] = pids[-1]
-        if len(found) == len(dirs) or time.time() >= deadline:
-            break
-        time.sleep(1)
-    for pd in dirs:
-        if pd not in found:
-            print(f"FAILED {label(who, pd)}: Runner did not start within 30 seconds.", flush=True)
-            failed = True
-            continue
-        attempt = re.search(r"\.a(\d+)\.pid$", found[pd].name).group(1)
-        watch.append({"label": label(who, pd), "slice": pd.name if pd != rd else None,
-                      "pid": int(found[pd].read_text()),
-                      "logs": (pd / f"{who}.a{attempt}.jsonl", pd / f"{who}.a{attempt}.err"),
-                      "meta": pd / f"{who}.a{attempt}.meta.json",
-                      "monitor_log": pd / f"{who}.a{attempt}.monitor.log",
-                      "size": -1, "change": time.time(), "warned": False})
-    if not watch:
-        sys.exit(1)
-    started = time.time()
-    done = []  # FINISHED lines, held until every watched pass has ended.
-    wait_for_exit(watch, min(5, TICK_SECONDS))
-    while True:
-        for w in list(watch):
-            alive = pid_alive(w["pid"])
-            size = sum(p.stat().st_size for p in w["logs"] if p.exists())
-            if size != w["size"]:
-                w["size"], w["change"], w["warned"] = size, time.time(), False
-            quiet = time.time() - w["change"]
-            with open(w["monitor_log"], "a") as fh:
-                fh.write(f"{now()} alive={alive} bytes={size} quiet={int(quiet)}s "
-                         f"elapsed={int(time.time() - started)}s\n")
-            if not alive:
-                watch.remove(w)
-                if not w["meta"].exists():
-                    print(f"FAILED {w['label']}: Runner exited without a result.", flush=True)
-                    failed = True
-                    continue
-                meta = read_json(w["meta"])
-                line = (f"{w['label']}: {meta['status']}, {meta['findings']} finding(s), "
-                        f"{meta.get('seconds', 0) / 60:.1f} min.")
-                if meta["status"] == "ok":
-                    done.append(f"FINISHED {line}")
-                else:
-                    failed = True
-                    print(f"FAILED {line}", flush=True)
-            elif quiet >= QUIET_SECONDS and not w["warned"]:
-                print(f"QUIET {w['label']}: No output for {int(quiet / 60)} min; process alive. "
-                      f"Normal at max effort; it stops at {SILENCE_SECONDS // 60} silent minutes.", flush=True)
-                w["warned"] = True
-        if done and (not watch or time.time() - started >= MONITOR_CAP_SECONDS):
-            print("\n".join(done), flush=True)
-        if not watch:
-            sys.exit(1 if failed else 0)
-        if time.time() - started >= MONITOR_CAP_SECONDS:
-            for w in watch:
-                again = f" with --slice {w['slice']}" if w["slice"] else ""
-                print(f"RE-ARM {w['label']}: Still running at the monitor cap; start the monitor again{again}.",
-                      flush=True)
-            sys.exit(0)
-        wait_for_exit(watch, TICK_SECONDS)
+    """Kept so a session that loaded an older SKILL.md doesn't fail. The runner watches itself now."""
+    print(f"FINISHED {a.reviewer}: No monitor is needed. `mmr.py codex` enforces its own time limits, logs a "
+          "reading a minute, and reports each pass when it exits.", flush=True)
 
 
 def cmd_claude_result(a):
@@ -1282,22 +1277,6 @@ def cmd_claude_result(a):
     shutil.copyfile(answer, final)
     finish_attempt(rd, who, attempt, None, final,
                    {"model": AGENT_MODEL[who], "effort": effort_for(s, who), "seconds": a.seconds, "ended_at": now()})
-
-
-def cmd_reread(a):
-    """Parse the last malformed answer again after a parser fix. Runs no reviewer."""
-    run, s = load(a.repo)
-    n = s["open_round"] or die("No open round.")
-    who = a.reviewer
-    rd = part_dir(round_dir(run, n), a.slice)
-    done = attempts(rd, who)
-    if not done or done[-1]["status"] != "malformed":
-        die(f"{who} has no malformed answer to re-read.")
-    last = done[-1]
-    kept = {k: v for k, v in last.items()
-            if k not in ("reviewer", "attempt", "status", "findings", "problems")}
-    finish_attempt(rd, who, last["attempt"], None, rd / f"{who}.a{last['attempt']}.final.md",
-                   {**kept, "reread_at": now()})
 
 
 def cmd_barrier(a):
@@ -1439,14 +1418,20 @@ def cmd_close(a):
     hard_last = n >= max_rounds(s)
     phase_last = phase in caps(s) and meta["phase_round"] >= phase_cap(s, phase)
     # A docs fix in the last Docs round takes one spare round for its check, once, when Final still fits.
-    docs_extra = bool(accepted and phase == "docs" and phase_last and not hard_last and not s.get("docs_extra")
-                      and max_rounds(s) - n >= 1 + caps(s)["final"] - s["phase_rounds"]["final"])
+    docs_extra = bool(accepted and phase == "docs" and phase_last and docs_extra_fits(s, n))
     if docs_extra:
         s["docs_extra"] = 1
         phase_last = False
     last = hard_last or phase_last
-    if accepted and last:
-        die("Last allowed round: a fix here would go unreviewed. Mark these findings open.")
+    if accepted and last and phase != "docs":
+        die("Last allowed round: a fix here would go unreviewed. Mark these findings open, and take the fix "
+            "out again if you already made it: HEAD must be the reviewed commit.")
+    # A docs fix in the last Docs round stands, with no round left to re-check it. The report lists it.
+    unchecked = accepted if last and phase == "docs" else []
+    for row in unchecked:
+        row["tag"] = "unchecked"
+    if a.known_failures and not a.tests:
+        die("--known-failures goes with --tests, the command you ran.")
     if held and not last and phase != "evidence":
         die("Status open is only for the last allowed round. Accept or reject instead.")
     head = git(top, "rev-parse", "HEAD")
@@ -1463,10 +1448,11 @@ def cmd_close(a):
          **{k: row[k] for k in ("sev", "loc", "status", "summary", "note", "age", "tag")}}
         for i, row in enumerate(rows, 1)])
     clean = not accepted and not held
-    with open(run / "rounds.tsv", "a") as fh:
-        values = [n, phase, meta["phase_round"], meta["scope"], meta["commit"], head,
-                  "yes" if clean else "no", len(accepted), len(rejected), len(held) + len(listed), a.tests or ""]
-        fh.write("\t".join(str(v) for v in values) + "\n")
+    write_tsv_rows(run / "rounds.tsv", ROUND_COLS, [{
+        "round": n, "phase": phase, "phase_round": meta["phase_round"], "scope": meta["scope"],
+        "commit": meta["commit"], "fix_commit": head, "clean": "yes" if clean else "no",
+        "accepted": len(accepted), "rejected": len(rejected), "open": len(held) + len(listed),
+        "tests": " ".join((a.tests or "").split()), "known_failures": " ".join((a.known_failures or "").split())}])
     s["open_round"] = None
     s["last_reviewed"] = meta["commit"]
     phases = s["phases"]
@@ -1486,7 +1472,8 @@ def cmd_close(a):
     elif phase == "docs":
         if clean or last:
             phases["docs"] = "converged" if clean else "ended"
-            message = "Docs finished. Next: mmr.py next --phase final"
+            message = ("Docs finished" + (f", with {len(unchecked)} fix(es) no round re-checked" if unchecked else "")
+                       + ". Next: mmr.py next --phase final")
         elif docs_extra:
             message = "This docs fix gets one more Docs round, from the spare rounds. " + message
     elif phase == "final":
@@ -1502,6 +1489,7 @@ def cmd_close(a):
         if any(r["sev"] in ("P0", "P1") for r in accepted):
             phases["code"] = "reopened"
             phases["final"] = "pending"
+            s["final_base"] = s["phase_rounds"]["final"]  # Final runs again, from its first round.
             message = "P0/P1 accepted. Code reopened. Next: mmr.py next --phase code"
         else:
             message = "Evidence round closed. Code stays closed."
@@ -1541,7 +1529,6 @@ def next_step(run, s):
 def cmd_status(a):
     run, s = load(a.repo)
     print(f"Run: {run}")
-    old_location_note(repo_root(a.repo), run)
     print(f"Branch: {s['branch']}  Base: {s['base']} at {s['base_commit'][:12]}")
     print(settings_line(s))
     print(f"Rounds used: {s['rounds']} of {max_rounds(s)}  By phase: {s['phase_rounds']}")
@@ -1559,36 +1546,6 @@ def cmd_status(a):
             for pd in pass_dirs(rd, who):
                 print(f"  {label(who, pd)}: {reviewer_status(pd, who)}")
     print(f"Next: {next_step(run, s)}")
-
-
-def cmd_migrate(a):
-    """Move the latest run out of the git dir, once. It copies first, so a failure
-    at any step leaves a working run."""
-    top = repo_root(a.repo)
-    src, root = current_run(top), runs_dir(top)
-    if not src:
-        die("No run found.")
-    if src.parent == root:
-        print(f"Already in the new location: {src}")
-        return
-    busy = [p.name for p in [*src.glob("rounds/*/*.pid"), *src.glob("rounds/*/*/*.pid")]
-            if not p.with_name(p.name[:-len(".pid")] + ".meta.json").exists()
-            and pid_alive(int(p.read_text()))]
-    if busy:
-        die("A reviewer is still running, so nothing moved: " + ", ".join(busy))
-    dst = root / src.name
-    if not dst.exists():
-        tmp = root / (src.name + ".moving")
-        root.mkdir(parents=True, exist_ok=True)
-        shutil.rmtree(tmp, ignore_errors=True)
-        shutil.copytree(src, tmp, symlinks=True)
-        for prompt in [*tmp.glob("rounds/*/prompt.md"), *tmp.glob("rounds/*/*/prompt.md")]:
-            prompt.write_text(prompt.read_text().replace(str(src), str(dst)))
-        os.rename(tmp, dst)
-    (root / "latest").write_text(dst.name + "\n")
-    shutil.rmtree(src)
-    (src.parent / "latest").unlink()
-    print(f"Moved run to: {dst}\nUse this path from now on, for triage.tsv too.")
 
 
 def cmd_stop(a):
@@ -1688,8 +1645,15 @@ def sweep_lines(run, s):
         return []
     found = [f"round {r['round']}: {len(missed(run, r['round'], s))}" for r in sweeps[1:]]
     old = "old code" if s.get("sweep_min_old") else "code an earlier sweep reviewed"
-    return [f"Full Code sweeps: {len(sweeps)} (rounds {', '.join(r['round'] for r in sweeps)}"
-            + (f"). Accepted P0/P1 on {old}: {', '.join(found)}" if found else ")")]
+    lines = [f"Full Code sweeps: {len(sweeps)} (rounds {', '.join(r['round'] for r in sweeps)}"
+             + (f"). Accepted P0/P1 on {old}: {', '.join(found)}" if found else ")")]
+    clean = [r["round"] for r in sweeps if r.get("clean") == "yes"]
+    if clean:
+        lines.append(f"Clean full sweep: round {clean[-1]} read the whole change and accepted nothing")
+    else:
+        lines.append(f"No full sweep came back clean: The last one (round {sweeps[-1]['round']}) accepted "
+                     f"{sweeps[-1]['accepted']} finding(s), and the rounds after it re-checked only the fixes")
+    return lines
 
 
 def late_lines(run):
@@ -1708,7 +1672,7 @@ def cmd_report(a):
            f"Rounds: {s['rounds']} total; Code {s['phase_rounds']['code']}, "
            f"Docs {s['phase_rounds']['docs']}, Final {s['phase_rounds']['final']}, "
            f"Evidence {s['phase_rounds']['evidence']}",
-           f"Result: {s['stopped'] or 'Converged'}",
+           f"Result: {result(s)}",
            *sweep_lines(run, s), *late_lines(run),
            settings_line(s),
            f"Branch: {s['branch']}" + (" (created for this run)" if s.get("created_branch") else ""),
@@ -1733,13 +1697,27 @@ def cmd_report(a):
     out += ["", "## Disputed (rejected, but raised by 2+ reviewers or at P0)", ""]
     out += [f"- {f['id']} [{f['sev']}] {f['loc']} ({f['reviewers']}): {f['summary']}. Rejected: {f['note']}"
             for f in disputed] or ["None."]
+    unchecked = [f for f in findings if f.get("tag") == "unchecked"]
+    if unchecked:
+        out += ["", "## Fixed in the last Docs round, with no round left to re-check", ""]
+        out += [f"- {f['id']} [{f['sev']}] {f['loc']}: {f['summary']}. {f['note']}" for f in unchecked]
     tests = sorted({r["tests"] for r in read_tsv(run / "rounds.tsv") if r.get("tests")})
     out += ["", "## Tests run during rounds", ""] + ([f"- {t}" for t in tests] or ["None."])
+    failing = [r for r in read_tsv(run / "rounds.tsv") if r.get("known_failures")]
+    if failing:
+        out += ["", "## Tests that failed at close, for a reason the fixer gives", ""]
+        out += [f"- Round {r['round']}: {r['known_failures']}" for r in failing]
     if (run / "cleanup.md").exists():
         out += ["", "## Cleanup", "", (run / "cleanup.md").read_text().strip()]
-    out += ["", "## Squash (only on the owner's OK)", "",
-            f"Folds the WIP commits on top of {s['start_head'][:12]}:",
-            f"git reset --soft {s['start_head']}", "git commit"]
+    merges = merges_since_start(s["repo"], s)
+    if merges:
+        out += ["", "## Squash", "",
+                f"Not offered: {len(merges)} merge commit(s) came in since {s['start_head'][:12]}, and a soft reset "
+                "there would fold them into one commit. Ask the owner how to squash."]
+    else:
+        out += ["", "## Squash (only on the owner's OK)", "",
+                f"Folds the WIP commits on top of {s['start_head'][:12]}:",
+                f"git reset --soft {s['start_head']}", "git commit"]
     text = "\n".join(out) + "\n"
     (run / "report.md").write_text(text)
     print(text)
@@ -1879,7 +1857,10 @@ def main():
     c.set_defaults(fn=cmd_picker)
     c = sub.add_parser("next")
     c.add_argument("--phase", required=True, choices=["code", "docs", "final", "evidence"])
-    c.add_argument("--note")
+    c.add_argument("--note", help="What a test or device run showed, for the reviewers. Required for evidence")
+    c.add_argument("--note-file", help="The same, from a file")
+    c.add_argument("--allow-merges", action="store_true",
+                   help="Review merge commits made since the review started as part of this run")
     c.set_defaults(fn=cmd_next)
     slice_help = "In a split round: the part (s1, s2, ..., cross or whole)"
     for name, fn in (("codex", cmd_codex), ("monitor", cmd_monitor)):
@@ -1895,10 +1876,6 @@ def main():
     c.add_argument("--seconds", type=float, required=True)
     c.add_argument("--file")
     c.set_defaults(fn=cmd_claude_result)
-    c = sub.add_parser("reread")
-    c.add_argument("--reviewer", required=True, choices=ALL_REVIEWERS + ["claude"])
-    c.add_argument("--slice", help=slice_help)
-    c.set_defaults(fn=cmd_reread)
     c = sub.add_parser("ages", help="Date findings with git blame; writes nothing")
     c.add_argument("--run", help="A run folder to read instead of this repo's current run")
     c.add_argument("--git", help="Read history from this repo instead of the run's checkout")
@@ -1910,12 +1887,14 @@ def main():
     c.add_argument("--files", action="store_true", help="List each slice's files")
     c.set_defaults(fn=cmd_slices)
     c = sub.add_parser("close")
-    c.add_argument("--tests")
+    c.add_argument("--tests", help="The test command that passed, or 'none: docs only'")
+    c.add_argument("--known-failures",
+                   help="Tests in that run that fail for a reason this change didn't cause: which, and why")
     c.set_defaults(fn=cmd_close)
     c = sub.add_parser("stop")
     c.add_argument("--reason", required=True)
     c.set_defaults(fn=cmd_stop)
-    for name, fn in (("barrier", cmd_barrier), ("status", cmd_status), ("migrate", cmd_migrate),
+    for name, fn in (("barrier", cmd_barrier), ("status", cmd_status),
                      ("report", cmd_report), ("archive", cmd_archive)):
         sub.add_parser(name).set_defaults(fn=fn)
     a = p.parse_args()

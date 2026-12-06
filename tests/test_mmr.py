@@ -31,6 +31,11 @@ if mode == "hang":
     time.sleep(600)
 if mode == "crash":
     sys.exit(7)
+if mode == "limit":
+    print(json.dumps({"type": "turn.failed", "error": {"message": "You've hit your usage limit. Visit "
+          "https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 2nd, 2026 11:42 AM."}}),
+          flush=True)
+    sys.exit(1)
 if mode == "slow":
     time.sleep(4)
     mode = "clean"
@@ -60,7 +65,7 @@ def latest_run(repo, env):
 
 
 def location_tests(tmp, env, intent):
-    """Runs live outside every repo, per repo and worktree. Old runs keep working, then move once."""
+    """Runs live outside every repo, per repo and worktree."""
     runs_home = Path(env["MMR_RUNS_HOME"])
 
     def g(repo, *args):
@@ -98,38 +103,9 @@ def location_tests(tmp, env, intent):
     check(len({r.parent for r in runs}) == 3, "one folder per repo and worktree")
     check(all(r.parent.parent == runs_home for r in runs), "runs are under the runs home")
     check(not any("multimod" in p.name for p in (repo1 / ".git").rglob("*")), "nothing in the git dir")
+    check(mmr(wt2, "migrate")[0] != 0 and mmr(wt2, "reread", "--reviewer", "terra")[0] != 0,
+          "the commands for older runs are gone")
 
-    # A run in the old place: every command reads it, and init won't start over it.
-    old_root = Path(g(wt2, "rev-parse", "--absolute-git-dir")) / "multimodal-review"
-    check(mmr(wt2, "next", "--phase", "code")[0] == 0, "open a round")
-    new_run = latest_run(wt2, env)
-    old_run = old_root / new_run.name
-    old_root.mkdir()
-    new_run.rename(old_run)
-    (new_run.parent / "latest").rename(old_root / "latest")
-    prompt = old_run / "rounds" / "01" / "prompt.md"
-    prompt.write_text(prompt.read_text().replace(str(new_run), str(old_run)))
-    code, out = mmr(wt2, "status")
-    check(code == 0 and str(old_run) in out and "Old location" in out, "old run still reads")
-    code, out = mmr(wt2, "init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))
-    check(code == 1 and "unfinished" in out, "init sees the old unfinished run")
-    pid = old_run / "rounds" / "01" / "terra.a1.pid"
-    pid.write_text(str(os.getpid()))
-    code, out = mmr(wt2, "migrate")
-    check(code == 1 and "still running" in out and old_run.exists(), "migrate waits for a live reviewer")
-    pid.unlink()
-    (old_run / "marker").write_text("x\n")
-
-    code, out = mmr(wt2, "migrate")
-    check(code == 0 and str(new_run) in out, "migrate moves the run")
-    check(not old_root.joinpath("latest").exists() and not old_run.exists(), "old copy gone")
-    check((new_run / "marker").exists(), "files moved")
-    moved = (new_run / "rounds" / "01" / "prompt.md").read_text()
-    check(str(new_run) in moved and str(old_run) not in moved, "prompt names the new diff path")
-    code, out = mmr(wt2, "status")
-    check(str(new_run) in out and "Old location" not in out and "Open round: 1" in out, "run continues")
-    code, out = mmr(wt2, "migrate")
-    check(code == 0 and "Already" in out, "second migrate does nothing")
 
 
 def parser_tests():
@@ -152,6 +128,11 @@ def parser_tests():
     for free in ("The retry loop drops the last item.", long_text):
         check(mmr.parse_final(free) == (True, [("P?", "")], []), "free-form answer goes to the fixer to read")
     check(not mmr.parse_final("  \n")[0], "only an empty answer is invalid")
+    long_clean = "NO BLOCKING ISSUES.\n\n" + "- Checked the retry loop against its callers, and it holds.\n" * 12
+    check(len(long_clean) > 300 and mmr.parse_final(long_clean) == (True, [], []),
+          "a long answer that opens with NO BLOCKING ISSUES is clean")
+    check(mmr.parse_final("I read every file in the delta.\n" * 12 + "NO BLOCKING ISSUES.") == (True, [], []),
+          "a long answer that ends with NO BLOCKING ISSUES is clean")
 
 
 def start_gate_tests(tmp, env, intent):
@@ -217,6 +198,19 @@ def start_gate_tests(tmp, env, intent):
     r = subprocess.run([sys.executable, MMR, "--repo", str(repo), "next", "--phase", "code"],
                        capture_output=True, text=True, env=env, timeout=60)
     check(r.returncode == 0, "left-out folder doesn't block a round")
+
+    # A left-out file the owner had already staged stays staged, and out of the snapshot.
+    repo = fresh()
+    g(repo, "checkout", "-qb", "feature")
+    (repo / "a.txt").write_text("two\n")
+    (repo / "private.txt").write_text("mine\n")
+    g(repo, "add", "private.txt")
+    code, out = init(repo, "--base", "main", "--leave-out", "private.txt")
+    shown = g(repo, "show", "--name-only", "--format=", "HEAD")
+    check(code == 0 and "a.txt" in shown and "private.txt" not in shown,
+          "a staged left-out file stays out of the snapshot")
+    check("A  private.txt" in subprocess.run(["git", "status", "--short"], cwd=repo, capture_output=True,
+                                             text=True).stdout, "and it stays staged")
 
     # Flagged file: exit 5 and nothing changes until the owner decides.
     repo = fresh()
@@ -379,7 +373,8 @@ def slice_tests(tmp, env, intent):
     code, out = mmr("codex", "--reviewer", "terra")
     check(code == 1 and "--slice" in out, "a second fan-out is refused")
     code, out = mmr("monitor", "--reviewer", "terra")
-    check(code == 0 and all(f"FINISHED terra {p}: ok" in out for p in parts), "one monitor covers every slice")
+    check(code == 0 and "FINISHED terra: No monitor is needed" in out,
+          "the old monitor command still answers, for sessions on older instructions")
     code, out = mmr("codex", "--reviewer", "terra", "--slice", "s9")
     check(code == 1 and "No slice s9" in out, "unknown slice refused")
     for p in parts:
@@ -425,9 +420,6 @@ def slice_tests(tmp, env, intent):
     check(code == 1 and "terra has no pass on whole" in out, "Codex can't take the whole pass")
     code, out = mmr("codex", "--reviewer", "terra")
     check(code == 0 and f"{len(mine)} of {len(mine)} slice passes ok" in out, "Codex runs only its own passes")
-    code, out = mmr("monitor", "--reviewer", "terra")
-    check(code == 0 and "FINISHED terra cross: ok" in out and "terra whole" not in out,
-          "the monitor watches only terra's passes")
     (rd / "whole" / "opus.answer.md").write_text("[P1] a.txt:1 | x -> y | Fix.")
     (rd / "s1" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
     code, out = mmr("claude-result", "--slice", "s1", "--seconds", "30")
@@ -485,19 +477,20 @@ def slice_tests(tmp, env, intent):
     code, out = mmr("barrier")
     check(code == 0 and "opus" not in out, "split sweep 2's barrier needs only terra")
 
-    # A failed slice: the monitor reports it and the rest, and only that slice reruns.
+    # A failed slice: only that slice reruns. A slice the usage limit stopped reruns with the fan-out.
     mmr("stop", "--reason", "Next scenario.")
     check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "failing split run")
     check(mmr("next", "--phase", "code")[0] == 0, "failing split round")
     modes.write_text("crash")
     check(mmr("codex", "--reviewer", "terra", "--slice", "s1")[0] == 1, "s1 crashes")
+    modes.write_text("limit")
+    code, out = mmr("codex", "--reviewer", "terra", "--slice", "s2")
+    check(code == 1 and "terra s2 attempt 1: limit" in out and "Codex said: You've hit your usage limit" in out
+          and "try again at Dec 2nd" in out, "a usage limit is named, with Codex's message and reset time")
     modes.write_text("")
-    check(mmr("codex", "--reviewer", "terra")[0] == 0, "the other slices still run")
-    code, out = mmr("monitor", "--reviewer", "terra")
-    check(code == 1 and "FAILED terra s1: crash" in out and "FINISHED terra s2: ok" in out,
-          "the monitor reports the failed slice and the finished ones")
-    check(out.index("FAILED terra s1") < out.index("FINISHED terra s2"),
-          "a failure is reported at once, and finished slices come together after it")
+    code, out = mmr("codex", "--reviewer", "terra")
+    check(code == 0 and "terra s2 attempt 2: ok" in out and "terra s1" not in out,
+          "the fan-out runs the slices that never started and the one the usage limit stopped")
     code, out = mmr("barrier")
     check(code == 1 and "terra s1: crash" in out, "barrier names the failed slice")
     code, out = mmr("codex", "--reviewer", "terra", "--slice", "s1")
@@ -839,8 +832,8 @@ def status_tests(tmp, env, intent):
 
 
 def wake_and_docs_tests(tmp, env, intent):
-    """The monitor ends within seconds of its runner, a last-round docs fix gets one more Docs round from the
-    spare rounds, and a triage row without a severity records no finding."""
+    """The runner logs its own readings, a last-round docs fix gets one more Docs round from the spare
+    rounds, and a triage row without a severity records no finding."""
     repo = tmp / "wake-docs"
     repo.mkdir()
     modes = Path(env["FAKE_MODE_FILE"])
@@ -859,8 +852,11 @@ def wake_and_docs_tests(tmp, env, intent):
         (latest_run(repo, env) / "rounds" / f"{n:02d}" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
         mmr("claude-result", "--seconds", "1")
 
+    opened = {}
+
     def docs_round(n, text, rows):
-        check(mmr("next", "--phase", "docs")[0] == 0, f"docs round {n}")
+        code, opened[n] = mmr("next", "--phase", "docs")
+        check(code == 0, f"docs round {n}")
         answers(n, "finding")
         (latest_run(repo, env) / "rounds" / f"{n:02d}" / "triage.tsv").write_text(HEADER + rows)
         if text:
@@ -883,18 +879,13 @@ def wake_and_docs_tests(tmp, env, intent):
     check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0, "wake-docs run")
     run = to_docs()
 
-    # A reading is a minute apart, but the monitor still ends within seconds of its runner.
+    # The runner reports its own result and logs a reading each tick, so no monitor runs beside it.
     modes.write_text("slow")
-    began = time.time()
-    runner = subprocess.Popen([sys.executable, MMR, "--repo", str(repo), "codex", "--reviewer", "terra"],
-                              env={**env, **GIT_ID}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    mon = subprocess.run([sys.executable, MMR, "--repo", str(repo), "monitor", "--reviewer", "terra"],
-                         env={**env, "MMR_TICK_SECONDS": "60", "MMR_QUIET_SECONDS": "120"},
-                         capture_output=True, text=True, timeout=90)
-    runner.wait(timeout=30)
-    took = time.time() - began
-    check(mon.returncode == 0 and "FINISHED terra: ok" in mon.stdout and took < 15,
-          f"the monitor ends within seconds of its runner, not a reading later ({took:.0f} s)")
+    code, out = mmr("codex", "--reviewer", "terra")
+    readings = (run / "rounds" / "01" / "terra.a1.monitor.log").read_text().splitlines()
+    check(code == 0 and "terra attempt 1: ok; 0 finding(s)." in out and len(readings) >= 1
+          and all(" bytes=" in ln and " quiet=" in ln and " elapsed=" in ln for ln in readings),
+          "the runner reports its result and logs its own readings")
     (run / "rounds" / "01" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
     mmr("claude-result", "--seconds", "1")
     check("Code converged" in mmr("close")[1], "wake-docs Code converges")
@@ -911,14 +902,21 @@ def wake_and_docs_tests(tmp, env, intent):
     check(code == 0 and "one more Docs round, from the spare rounds" in out
           and out.rstrip().endswith("Next: mmr.py next --phase docs"), "a last-round docs fix gets one more round")
     check(json.loads((run / "run.json").read_text())["docs_extra"] == 1, "the extra Docs round is stored")
-    code, out = docs_round(4, "", "terra\tP2\ta.txt:1\taccepted\tOne more\ta.txt: Say five\n")
-    check(code == 1 and "unreviewed" in out, "the extra Docs round is given only once")
-    (run / "rounds" / "04" / "triage.tsv").write_text(HEADER + "terra\tP2\ta.txt:1\topen\tOne more\tLeft for later\n")
-    code, out = mmr("close")
-    check(code == 0 and "Docs finished. Next: mmr.py next --phase final" in out, "Docs ends after the extra round")
+    check("Last allowed round" not in opened[3], "Docs round 2 isn't the last while an extra round fits")
+    code, out = docs_round(4, "five", "terra\tP2\ta.txt:1\taccepted\tOne more\ta.txt: Say five\n")
+    check("Last allowed round: A docs fix made here gets no re-review" in opened[4],
+          "next says when a Docs round is the last allowed one")
+    check(code == 0 and "one more Docs round" not in out
+          and "Docs finished, with 1 fix(es) no round re-checked. Next: mmr.py next --phase final" in out,
+          "the last Docs round takes a fix, and the extra round is given only once")
+    last = (run / "findings.tsv").read_text().splitlines()[-1].split("\t")
+    check(last[6] == "accepted" and last[-1] == "unchecked", "that fix is recorded as accepted and unchecked")
+    report = mmr("report")[1]
+    check("## Fixed in the last Docs round, with no round left to re-check" in report and "One more" in report
+          and "Result: Not finished: Final pending" in report, "the report lists it, and says Final is left")
     check(mmr("next", "--phase", "docs")[0] == 1, "no Docs round after that")
 
-    # With no room for Final after it, the last Docs round keeps refusing a fix.
+    # With no room for Final after it, there is no extra round, and the fix is unchecked at once.
     mmr("stop", "--reason", "Next scenario.")
     check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "tight run")
     run = latest_run(repo, env)
@@ -931,7 +929,132 @@ def wake_and_docs_tests(tmp, env, intent):
     (run / "cleanup.md").write_text("Nothing.\n")
     check(docs_round(2, "six", "terra\tP2\ta.txt:1\taccepted\tStale\ta.txt: Say six\n")[0] == 0, "tight docs 1")
     code, out = docs_round(3, "seven", "terra\tP2\ta.txt:1\taccepted\tStale\ta.txt: Say seven\n")
-    check(code == 1 and "unreviewed" in out, "no extra Docs round when Final wouldn't fit")
+    check("Last allowed round: A docs fix" in opened[3] and code == 0 and "one more Docs round" not in out
+          and "1 fix(es) no round re-checked" in out, "no extra Docs round when Final wouldn't fit")
+
+
+def review_fix_tests(tmp, env, intent):
+    """Fixes from the December review of the skill: notes in any prompt, tests that fail for another reason,
+    an honest sweep line, Final after an evidence round reopens Code, and merges or rebases mid-review."""
+    repo = tmp / "review-fixes"
+    repo.mkdir()
+    modes = Path(env["FAKE_MODE_FILE"])
+
+    def g(*args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.t", *args], cwd=repo,
+                              capture_output=True, text=True).stdout.strip()
+
+    def mmr(*args):
+        r = subprocess.run([sys.executable, MMR, "--repo", str(repo), *args], capture_output=True,
+                           text=True, env={**env, **GIT_ID}, timeout=90)
+        return r.returncode, r.stdout + r.stderr
+
+    def answers(n, terra):
+        modes.write_text(terra)
+        mmr("codex", "--reviewer", "terra")
+        (latest_run(repo, env) / "rounds" / f"{n:02d}" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
+        mmr("claude-result", "--seconds", "1")
+
+    def fix(n, sev, text):
+        """Triage terra's finding as accepted and commit the fix."""
+        (latest_run(repo, env) / "rounds" / f"{n:02d}" / "triage.tsv").write_text(
+            HEADER + f"terra\t{sev}\ta.txt:1\taccepted\tBug {n}\ta.txt: Say {text}\n")
+        (repo / "a.txt").write_text(text + "\n")
+        g("commit", "-qam", f"WIP round {n}")
+
+    (repo / "a.txt").write_text("one\n")
+    g("init", "-q", "-b", "main")
+    g("add", "-A")
+    g("commit", "-qm", "one")
+    g("checkout", "-qb", "feature")
+    (repo / "a.txt").write_text("two\n")
+    g("commit", "-qam", "two")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0, "fixes run")
+    run = latest_run(repo, env)
+
+    # Round 1: a note for the reviewers in an ordinary round, and a test that fails for another reason.
+    code, out = mmr("next", "--phase", "code", "--note", "All ten sync tests were skipped.")
+    prompt = (run / "rounds" / "01" / "prompt.md").read_text()
+    check(code == 0 and "## Test and device results from the fixer" in prompt
+          and "All ten sync tests were skipped." in prompt and "## New evidence" not in prompt,
+          "a note reaches the reviewers in any round")
+    answers(1, "finding")
+    fix(1, "P1", "three")
+    code, out = mmr("close", "--known-failures", "t_old fails on main too")
+    check(code == 1 and "--known-failures goes with --tests" in out, "known failures need the test command")
+    check(mmr("close", "--tests", "make test", "--known-failures", "t_old fails on main too")[0] == 0,
+          "a round closes with a named failing test")
+    check(mmr("next", "--phase", "code")[0] == 0, "fixes sweep 2")
+    answers(2, "clean")
+    check("Code converged" in mmr("close")[1], "fixes Code converges on a clean sweep")
+    report = mmr("report")[1]
+    check("## Tests that failed at close, for a reason the fixer gives" in report
+          and "- Round 1: t_old fails on main too" in report, "the report names tests that failed at close")
+    check("Clean full sweep: round 2 read the whole change and accepted nothing" in report
+          and "No full sweep came back clean" not in report, "the report says when a full sweep was clean")
+
+    # Final runs, an evidence round reopens Code, and Final runs again from its first round.
+    (run / "cleanup.md").write_text("Nothing.\n")
+    check(mmr("next", "--phase", "docs")[0] == 0, "fixes docs 1")
+    answers(3, "finding")
+    fix(3, "P2", "four")
+    check(mmr("close", "--tests", "none: docs only")[0] == 0, "fixes docs 1 closes")
+    check(mmr("next", "--phase", "docs")[0] == 0, "fixes docs 2")
+    answers(4, "clean")
+    check("Docs finished" in mmr("close")[1], "fixes Docs converges")
+    code, out = mmr("next", "--phase", "final")
+    check(code == 0 and "since-sweep" in out, "Final checks the code since the last sweep")
+    answers(5, "clean")
+    check("Final converged" in mmr("close")[1], "fixes Final converges")
+    check("Result: Converged" in mmr("report")[1], "the report says Converged once every phase is done")
+    (repo / "a.txt").write_text("five\n")
+    g("commit", "-qam", "WIP evidence fix")
+    check(mmr("next", "--phase", "evidence", "--note", "The device showed five")[0] == 0, "fixes evidence round")
+    answers(6, "finding")
+    fix(6, "P1", "six")
+    check("Code reopened" in mmr("close", "--tests", "make test")[1], "evidence reopens Code after Final")
+    check(mmr("next", "--phase", "code")[0] == 0, "fixes reopened Code round")
+    answers(7, "clean")
+    check("Code converged. Next: mmr.py next --phase final" in mmr("close")[1], "reopened Code converges")
+    check("Result: Not finished: Final pending" in mmr("report")[1],
+          "the report doesn't say Converged while Final is left")
+    code, out = mmr("next", "--phase", "final")
+    check(code == 0 and "since-sweep" in out and "phase round 2" in out,
+          "Final runs again after a reopen, from the last sweep")
+    answers(8, "clean")
+    check("Final converged" in mmr("close")[1], "the second Final converges")
+    report = mmr("report")[1]
+    check("Result: Converged" in report and "git reset --soft" in report, "the report offers the squash")
+
+    # A merge made during the review is stopped until the owner allows it, and the squash isn't offered.
+    mmr("stop", "--reason", "Next scenario.")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0,
+          "merge run")
+    g("checkout", "-q", "main")
+    (repo / "b.txt").write_text("other work\n")
+    g("add", "-A")
+    g("commit", "-qm", "other work")
+    g("checkout", "-q", "feature")
+    g("merge", "-q", "--no-ff", "-m", "Merge main", "main")
+    code, out = mmr("next", "--phase", "code")
+    check(code == 6 and "1 merge commit(s) since the review started" in out and "--allow-merges" in out,
+          "a merge made during the review stops the next round")
+    check(mmr("next", "--phase", "code", "--allow-merges")[0] == 0, "the owner can allow the merge")
+    answers(1, "finding")
+    fix(1, "P1", "seven")
+    check(mmr("close", "--tests", "make test")[0] == 0, "merge run round 1 closes")
+    check(mmr("next", "--phase", "code")[0] == 0, "an allowed merge isn't asked about again")
+    report = mmr("report")[1]
+    check("Not offered: 1 merge commit(s) came in" in report and "git reset --soft" not in report,
+          "the report offers no squash across a merge")
+
+    # A rebase or reset drops the commit the review started from.
+    mmr("stop", "--reason", "Next scenario.")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0,
+          "rebase run")
+    g("commit", "-q", "--amend", "-m", "Rewritten")
+    code, out = mmr("next", "--phase", "code")
+    check(code == 6 and "rebased or reset" in out, "rewritten history stops the next round")
 
 
 def legacy_findings_tests(tmp, env, intent):
@@ -1122,6 +1245,7 @@ def main():
     sweep_tests(tmp, env, intent)
     status_tests(tmp, env, intent)
     wake_and_docs_tests(tmp, env, intent)
+    review_fix_tests(tmp, env, intent)
     legacy_findings_tests(tmp, env, intent)
 
     sh("git", "init", "-q", "-b", "main")
@@ -1243,6 +1367,8 @@ def main():
     check(code == 0 and "| terra |" in out and "| sol |" not in out and "Still bad" in out, "report")
     check("Caller guards it" not in out.split("## Disputed")[1].split("## Tests")[0], "single rejection not disputed")
     check("make test" in out and "git reset --soft" in out, "report has tests and squash")
+    check("No full sweep came back clean: The last one (round 2) accepted 1 finding(s)" in out,
+          "the report says when no full sweep was clean")
 
     # The reviewer summary every review ends with: the report's numbers as widget code, the winner first.
     report = out
@@ -1315,16 +1441,11 @@ def main():
     check(code == 4 and "limit" in out, "rerun limit")
 
     modes.write_text("hang")
-    proc = subprocess.Popen([sys.executable, MMR, "--repo", str(repo), "codex", "--reviewer", "terra"],
-                            env={**env, "MMR_CAP_SECONDS": "6"}, stdout=subprocess.DEVNULL)
-    mon = subprocess.run([sys.executable, MMR, "--repo", str(repo), "monitor", "--reviewer", "terra"],
-                         env=env, capture_output=True, text=True, timeout=40)
-    proc.wait(timeout=20)
-    check("QUIET terra" in mon.stdout, "monitor warns on quiet")
-    check("FAILED terra: timeout" in mon.stdout and mon.returncode == 1, "monitor reports timeout by PID exit")
+    code, out = mmr("codex", "--reviewer", "terra", extra={"MMR_CAP_SECONDS": "6"})
+    check(code == 1 and "terra attempt 1: timeout" in out, "the runner stops a pass at the time cap and says so")
     code, out = mmr("codex", "--reviewer", "terra")
     check(code == 4 and "hung" in out, "no rerun after timeout")
-    check(list(rd(1).glob("terra.a1.monitor.log")), "monitor log written")
+    check(len((rd(1) / "terra.a1.monitor.log").read_text().splitlines()) >= 3, "the runner logged its readings")
 
     # A silent reviewer is stopped at the silence limit, well before the total cap.
     mmr("stop", "--reason", "Next scenario.")
@@ -1340,39 +1461,34 @@ def main():
     code, out = mmr("codex", "--reviewer", "terra")
     check(code == 4 and "hung" in out, "no rerun after a stall")
 
-    # A saved answer that only an older parser refused: re-read it, with no reviewer run.
+    # A Codex usage limit isn't a crash: It doesn't use up the rerun, and a pass stops after three of them.
+    mmr("stop", "--reason", "Next scenario.")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "limit run")
+    check(mmr("next", "--phase", "code")[0] == 0, "limit run round")
+    modes.write_text("limit crash limit")
+    code, out = mmr("codex", "--reviewer", "terra")
+    check(code == 1 and "terra attempt 1: limit" in out and "try again at Dec 2nd, 2026 11:42 AM" in out,
+          "a usage limit shows Codex's reset time")
+    check("terra: limit" in mmr("barrier")[1] and "terra: limit" in mmr("status")[1], "barrier and status name it")
+    check("attempt 2: crash" in mmr("codex", "--reviewer", "terra")[1], "a crash after a limit is attempt 2")
+    check("attempt 3: limit" in mmr("codex", "--reviewer", "terra")[1], "a second limit is attempt 3")
+    modes.write_text("clean")
+    code, out = mmr("codex", "--reviewer", "terra")
+    check(code == 0 and "attempt 4: ok" in out, "two limits and one crash still leave the one rerun")
+    mmr("stop", "--reason", "Next scenario.")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "limit loop run")
+    check(mmr("next", "--phase", "code")[0] == 0, "limit loop round")
+    modes.write_text("limit limit limit")
+    for attempt in (1, 2, 3):
+        check(f"attempt {attempt}: limit" in mmr("codex", "--reviewer", "terra")[1], f"limit {attempt}")
+    code, out = mmr("codex", "--reviewer", "terra")
+    check(code == 4 and "hit the Codex usage limit 3 times" in out and "Tell the owner when the limit resets" in out,
+          "a pass isn't rerun after three usage limits")
+
+    # An answer in any clear form is taken, and the prompt asks for none.
     mmr("stop", "--reason", "Next scenario.")
     check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "fourth run")
     check(mmr("next", "--phase", "code")[0] == 0, "fourth run round")
-    code, out = mmr("reread", "--reviewer", "terra")
-    check(code == 1 and "no malformed" in out, "nothing to re-read yet")
-    reviewers(1)
-    code, out = mmr("reread", "--reviewer", "terra")
-    check(code == 1 and "no malformed" in out, "valid answer isn't re-read")
-    for name in ("terra.final.md", "terra.a1.meta.json"):
-        (rd(1) / name).unlink()
-    for attempt in (1, 2):
-        (rd(1) / f"terra.a{attempt}.final.md").write_text("[P1] [a.txt:1](/abs/a.txt:1) | x -> y | Fix.\n")
-        (rd(1) / f"terra.a{attempt}.meta.json").write_text(json.dumps(
-            {"reviewer": "terra", "attempt": attempt, "status": "malformed", "findings": 0,
-             "problems": ["Bad line"], "seconds": 90, "thread_id": f"t{attempt}"}))
-    check(mmr("barrier")[0] == 1, "barrier blocks at the rerun limit")
-    code, out = mmr("codex", "--reviewer", "terra")
-    check(code == 4 and "limit" in out, "no third reviewer run")
-    calls = Path(str(modes) + ".args").stat().st_mtime
-    saved = (rd(1) / "terra.a2.final.md").read_text()
-    (rd(1) / "terra.a2.final.md").write_text("")
-    code, out = mmr("reread", "--reviewer", "terra")
-    check(code == 1 and "malformed" in out and mmr("barrier")[0] == 1, "an empty answer stays invalid")
-    (rd(1) / "terra.a2.final.md").write_text(saved)
-    code, out = mmr("reread", "--reviewer", "terra")
-    check(code == 0 and "attempt 2: ok; 1 finding" in out, "re-read accepts the saved answer")
-    check(Path(str(modes) + ".args").stat().st_mtime == calls, "re-read runs no reviewer")
-    meta = json.loads((rd(1) / "terra.a2.meta.json").read_text())
-    check(meta["thread_id"] == "t2" and meta["seconds"] == 90 and meta["status"] == "ok", "re-read keeps run details")
-    check((rd(1) / "terra.final.md").exists() and mmr("barrier")[0] == 0, "barrier passes after the re-read")
-    (rd(1) / "triage.tsv").write_text(HEADER + "terra\tP1\ta.txt:1\trejected\tNot real\tGuarded: a.txt:1\n")
-    check(mmr("close")[0] == 0, "round closes after the re-read")
     check("Any clear form is fine" in (rd(1) / "prompt.md").read_text(), "prompt doesn't demand a format")
 
     # A Codex exit error after a full answer keeps the paid-for answer.
