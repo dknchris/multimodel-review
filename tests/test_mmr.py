@@ -842,8 +842,9 @@ def status_tests(tmp, env, intent):
     check("Every rerun and retry keeps it, so never add `--standard-tier` on your own" in skill
           and "on the same speed tier as before" in skill, "a rerun or retry keeps the speed tier the owner chose")
     check(all(word in skill for word in ("`garbled`", "--after-garbled", "mmr drop --reviewer",
-                                         "mmr replace --reviewer", "Start nothing more")),
-          "the skill stops on a garbled answer and asks the owner how to go on")
+                                         "mmr replace --reviewer", "start nothing more",
+                                         "retries a garbled Codex pass twice by itself")),
+          "the skill retries a garbled answer twice, then stops and asks the owner how to go on")
     check(all(word in skill for word in ("`limit`", "--allow-merges", "--known-failures", "--note-file",
                                          "`Last allowed round`", "read your own fix diff")),
           "the skill covers usage limits, merges, failing tests, notes, last rounds and the fix re-read")
@@ -1542,37 +1543,42 @@ def main():
     check(code == 4 and "hit the Codex usage limit 3 times" in out and "Tell the owner when the limit resets" in out,
           "a pass isn't rerun after three usage limits")
 
-    # A model that glitches into noise: The round stops there, and nothing reruns it until the owner has said so.
+    # A model that glitches into noise is retried twice by the helper itself, on the same tier.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "noise run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new",
+              "--fast", "terra")[0] == 0, "noise run")
     check(mmr("next", "--phase", "code")[0] == 0, "noise run round")
-    modes.write_text("noise clean")
+    modes.write_text("noise noise clean")
     code, out = mmr("codex", "--reviewer", "terra")
-    check(code == 1 and "terra attempt 1: garbled" in out and "Unreadable answer" in out,
-          "an answer of random words isn't taken as a finding")
-    code, out = mmr("barrier")
-    check(code == 1 and "terra: garbled" in out and "Ask the owner whether to retry" in out,
-          "the barrier blocks on it and says to ask the owner")
-    code, out = mmr("codex", "--reviewer", "terra")
-    check(code == 1 and "ask the owner before anything else" in out and "mmr.py replace" in out,
-          "a garbled answer isn't rerun until the owner has said so")
-    code, out = mmr("codex", "--reviewer", "terra", "--after-garbled")
-    check(code == 0 and "attempt 2: ok" in out, "the owner's retry runs the reviewer again")
+    check(code == 0 and "terra attempt 1: garbled" in out and "Unreadable answer" in out
+          and "Garbled answer 1 of 3, so it runs again on the same tier" in out and "terra attempt 2: garbled" in out
+          and "terra attempt 3: ok" in out, "a garbled answer is retried twice, and the third try can succeed")
+    check('service_tier="priority"' in Path(str(modes) + ".args").read_text(), "the retries keep the fast tier")
+    check(mmr("barrier")[1].count("terra: ok") == 1, "the barrier sees the good answer")
     code, out = mmr("drop", "--reviewer", "terra", "--reason", "No reason")
     check(code == 0 and "terra is out of the review, from the end of this round" in out,
           "a reviewer can be dropped even after it answered")
 
-    # The owner goes on without the reviewer: It leaves the review, and the round closes on the other answer.
+    # Three garbled answers in a row: The round stops there until the owner decides.
     mmr("stop", "--reason", "Next scenario.")
     check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "drop run")
     check(mmr("next", "--phase", "code")[0] == 0, "drop run round")
-    modes.write_text("noise noise")
-    mmr("codex", "--reviewer", "terra")
-    check("attempt 2: garbled" in mmr("codex", "--reviewer", "terra", "--after-garbled")[1], "the retry is noise too")
-    check(mmr("codex", "--reviewer", "terra", "--after-garbled")[0] == 4, "no third attempt")
+    modes.write_text("noise noise noise noise clean")
+    code, out = mmr("codex", "--reviewer", "terra")
+    check(code == 1 and "terra attempt 3: garbled" in out and "attempt 4" not in out,
+          "after three garbled answers the helper stops retrying")
+    code, out = mmr("barrier")
+    check(code == 1 and "terra: garbled" in out and "Ask the owner whether to go on without that reviewer" in out,
+          "the barrier blocks and says to ask the owner")
+    code, out = mmr("codex", "--reviewer", "terra")
+    check(code == 1 and "answered with noise 3 times in a row" in out and "mmr.py replace" in out,
+          "nothing reruns it again until the owner has said so")
+    code, out = mmr("codex", "--reviewer", "terra", "--after-garbled")
+    check(code == 1 and "terra attempt 4: garbled" in out and "attempt 5" not in out,
+          "the owner's extra try is one attempt, with no automatic retries after it")
     (rd(1) / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
     check(mmr("claude-result", "--seconds", "60")[0] == 0 and mmr("barrier")[0] == 1, "the barrier still blocks")
-    code, out = mmr("drop", "--reviewer", "terra", "--reason", "Garbled twice")
+    code, out = mmr("drop", "--reviewer", "terra", "--reason", "Garbled four times")
     check(code == 0 and "terra: skipped for round 1." in out and "terra is out of the review" in out
           and "Leaving when this round closes: terra" in mmr("status")[1], "the owner goes on without terra")
     code, out = mmr("drop", "--reviewer", "opus", "--reason", "Opus too")
@@ -1585,7 +1591,7 @@ def main():
     check(state["reviewers"] == ["opus"] and state["former"] == ["terra"] and "leaving" not in state,
           "terra has left the panel once the round is closed")
     report = mmr("report")[1]
-    check("## Reviewers that left the review" in report and "- Round 1: terra left. Garbled twice" in report
+    check("## Reviewers that left the review" in report and "- Round 1: terra left. Garbled four times" in report
           and "| terra |" in report and "| opus |" in report, "the report says who left, and keeps their numbers")
     code, out = mmr("summary", "--offline")
     data = json.loads(re.search(r"window\.MMR_SUMMARY=(.*?);</script>", out)[1])
@@ -1595,7 +1601,7 @@ def main():
     mmr("stop", "--reason", "Next scenario.")
     check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "replace run")
     check(mmr("next", "--phase", "code")[0] == 0, "replace run round")
-    modes.write_text("noise finding")
+    modes.write_text("noise noise noise finding")
     mmr("codex", "--reviewer", "terra")
     for bad, why in (("opus", "is or was already a reviewer"), ("sol luna", "--with takes one reviewer"),
                      ("venus", "Unknown reviewer")):
@@ -1619,11 +1625,27 @@ def main():
     mmr("stop", "--reason", "Next scenario.")
     check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "claude replace run")
     check(mmr("next", "--phase", "code")[0] == 0, "claude replace round")
-    modes.write_text("noise")
+    modes.write_text("noise noise noise")
     mmr("codex", "--reviewer", "terra")
     code, out = mmr("replace", "--reviewer", "terra", "--with", "fable", "--reason", "Garbled")
     check(code == 0 and "Claude Agent fable: model fable, effort xhigh" in out and "fable.answer.md" in out,
           "a Claude model can take a Codex reviewer's place, and replace prints its Agent line")
+
+    # A Claude reviewer's garbled answer: The helper says to spawn a fresh Agent, twice at most.
+    mmr("stop", "--reason", "Next scenario.")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "claude noise run")
+    check(mmr("next", "--phase", "code")[0] == 0, "claude noise round")
+    noise = "posite alip Sousa PROPERTY syd Poz scheme HOTEL " * 12 + "_attach " * 300
+    (rd(1) / "opus.answer.md").write_text(noise)
+    code, out = mmr("claude-result", "--seconds", "60")
+    check(code == 1 and "opus attempt 1: garbled" in out and "Garbled answer 1 of 3: Spawn a fresh Agent" in out,
+          "a Claude reviewer's garbled answer asks for a fresh Agent")
+    mmr("claude-result", "--seconds", "60")
+    code, out = mmr("claude-result", "--seconds", "60")
+    check(code == 1 and "opus attempt 3: garbled" in out and "Spawn a fresh Agent" not in out,
+          "after three garbled answers it asks for no more Agents")
+    code, out = mmr("claude-result", "--seconds", "60")
+    check(code == 1 and "answered with noise 3 times in a row" in out, "and takes no fourth answer on its own")
 
     # An answer in any clear form is taken, and the prompt asks for none.
     mmr("stop", "--reason", "Next scenario.")

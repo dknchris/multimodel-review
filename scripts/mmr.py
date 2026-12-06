@@ -49,6 +49,9 @@ MAX_ATTEMPTS = 2
 # this many times is no longer rerun, so a session can't loop on it.
 MAX_LIMIT_FAILS = 3
 LIMIT_RE = re.compile(r"usage limit|rate limit|quota", re.I)
+# A garbled answer is the model failing, not the reviewer's work. A pass gets this many tries in a row, the
+# first and two automatic retries on the same tier, before the round stops for the owner.
+GARBLED_TRIES = 3
 CAPS = {"code": 20, "docs": 2, "final": 2}
 SPARE = 2  # Rounds on top of the phase caps, for evidence rounds after a device test.
 HARD_STOP = 26  # Default limit: 20 Code + 2 Docs + 2 Final + 2 spare.
@@ -516,17 +519,28 @@ def next_attempt_allowed(rd, who, after_garbled=False):
         die(f"{who} was skipped for this round on the owner's OK.")
     if done and done[-1]["status"] in ("timeout", "stalled"):
         die(f"{who} hung ({done[-1]['status']}). Do not rerun with the same wait: stop and report.", 4)
-    counted = [m for m in done if m["status"] != "limit"]
+    counted = [m for m in done if m["status"] not in ("limit", "garbled")]
     if len(counted) >= MAX_ATTEMPTS:
         die(f"{who} failed {len(counted)} times. Rerun limit reached: stop and report.", 4)
-    if len(done) - len(counted) >= MAX_LIMIT_FAILS:
-        die(f"{who} hit the Codex usage limit {len(done) - len(counted)} times on this pass. Don't rerun it "
+    limits = sum(m["status"] == "limit" for m in done)
+    if limits >= MAX_LIMIT_FAILS:
+        die(f"{who} hit the Codex usage limit {limits} times on this pass. Don't rerun it "
             "again: Tell the owner when the limit resets, and ask whether to wait or stop.", 4)
-    if done and done[-1]["status"] == "garbled" and not after_garbled:
-        die(f"{who}'s last answer was garbled. That is the model failing, so ask the owner before anything else: "
-            f"Retry once (add --after-garbled), go on without {who} (mmr.py drop), replace it with another "
-            "model (mmr.py replace), or stop (mmr.py stop).")
+    if garbled_in_a_row(done) >= GARBLED_TRIES and not after_garbled:
+        die(f"{who} answered with noise {garbled_in_a_row(done)} times in a row, so the model is failing. Ask the "
+            f"owner: Go on without {who} (mmr.py drop), replace it with another model (mmr.py replace), stop "
+            "(mmr.py stop), or try once more (add --after-garbled).")
     return len(done) + 1  # Every attempt keeps its own files, counted or not.
+
+
+def garbled_in_a_row(done):
+    """How many of a pass's latest attempts, counted back from the last, were garbled."""
+    n = 0
+    for m in reversed(done):
+        if m["status"] != "garbled":
+            break
+        n += 1
+    return n
 
 
 def finish_attempt(rd, who, n, status, final_path, extra):
@@ -544,7 +558,7 @@ def finish_attempt(rd, who, n, status, final_path, extra):
         print(f"  {problem}")
     if extra.get("error"):
         print(f"  Codex said: {extra['error']}", flush=True)
-    sys.exit(0 if status == "ok" else 1)
+    return status
 
 
 # ---------- commands ----------
@@ -1202,73 +1216,81 @@ def cmd_codex(a):
     rd = part_dir(round_dir(run, n), a.slice)
     if a.slice and rd not in pass_dirs(round_dir(run, n), who):
         not_assigned(round_dir(run, n), who, rd)
-    attempt = next_attempt_allowed(rd, who, a.after_garbled)
-    log = rd / f"{who}.a{attempt}.jsonl"
-    err = rd / f"{who}.a{attempt}.err"
-    final = rd / f"{who}.a{attempt}.final.md"
-    (rd / f"{who}.a{attempt}.pid").write_text(str(os.getpid()))
-    cmd = [CODEX, "exec", "--ignore-user-config", "--json",
-           "--disable", "apps", "--disable", "plugins", "--disable", "multi_agent",
-           "-m", MODELS[who],
-           "-c", f'model_reasoning_effort="{effort_for(s, who)}"',
-           *(["-c", 'service_tier="priority"']
-             if is_fast(s, who) and not getattr(a, "standard_tier", False) else []),
-           "-c", 'web_search="live"',
-           "-c", 'model_reasoning_summary="auto"',
-           "-s", "read-only", "-C", s["repo"], "-o", str(final), "-"]
-    began = time.monotonic()
-    status = None
-    with open(rd / "prompt.md") as fin, open(log, "w") as out, open(err, "w") as errf:
-        proc = subprocess.Popen(cmd, stdin=fin, stdout=out, stderr=errf, start_new_session=True)
+    tries = 0
+    while True:  # One attempt, and again while its answer is garbled, up to GARBLED_TRIES in a row.
+        attempt = next_attempt_allowed(rd, who, a.after_garbled or tries > 0)
+        log = rd / f"{who}.a{attempt}.jsonl"
+        err = rd / f"{who}.a{attempt}.err"
+        final = rd / f"{who}.a{attempt}.final.md"
+        (rd / f"{who}.a{attempt}.pid").write_text(str(os.getpid()))
+        cmd = [CODEX, "exec", "--ignore-user-config", "--json",
+               "--disable", "apps", "--disable", "plugins", "--disable", "multi_agent",
+               "-m", MODELS[who],
+               "-c", f'model_reasoning_effort="{effort_for(s, who)}"',
+               *(["-c", 'service_tier="priority"']
+                 if is_fast(s, who) and not getattr(a, "standard_tier", False) else []),
+               "-c", 'web_search="live"',
+               "-c", 'model_reasoning_summary="auto"',
+               "-s", "read-only", "-C", s["repo"], "-o", str(final), "-"]
+        began = time.monotonic()
+        status = None
+        with open(rd / "prompt.md") as fin, open(log, "w") as out, open(err, "w") as errf:
+            proc = subprocess.Popen(cmd, stdin=fin, stdout=out, stderr=errf, start_new_session=True)
 
-        def stop_child(*_):
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            def stop_child(*_):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
-        signal.signal(signal.SIGTERM, stop_child)
-        # Monotonic time, so a sleeping laptop doesn't look like a silent reviewer.
-        last_size, last_change = -1, time.monotonic()
-        read_at = began
-        while True:
-            try:
-                rc = proc.wait(timeout=2)
-                break
-            except subprocess.TimeoutExpired:
-                size = log.stat().st_size + err.stat().st_size
-                if size != last_size:
-                    last_size, last_change = size, time.monotonic()
-                if time.monotonic() - read_at >= TICK_SECONDS:
-                    # One reading a minute, for anyone who wants to see how a pass went.
-                    read_at = time.monotonic()
-                    with open(rd / f"{who}.a{attempt}.monitor.log", "a") as fh:
-                        fh.write(f"{now()} bytes={size} quiet={int(read_at - last_change)}s "
-                                 f"elapsed={int(read_at - began)}s\n")
-                if time.monotonic() - began >= CAP_SECONDS:
-                    status = "timeout"
-                elif time.monotonic() - last_change >= SILENCE_SECONDS:
-                    status = "stalled"
-                if status:
-                    stop_child()
-                    rc = proc.wait()
+            signal.signal(signal.SIGTERM, stop_child)
+            # Monotonic time, so a sleeping laptop doesn't look like a silent reviewer.
+            last_size, last_change = -1, time.monotonic()
+            read_at = began
+            while True:
+                try:
+                    rc = proc.wait(timeout=2)
                     break
-    error = ""
-    if status is None and rc != 0 and not (final.exists() and final.read_text().strip()):
-        error = failure_message(log)
-        status = "limit" if LIMIT_RE.search(error) else "crash"
-    thread_id = ""
-    if log.exists():
-        with open(log) as fh:
-            first = fh.readline()
-        try:
-            thread_id = json.loads(first).get("thread_id", "")
-        except ValueError:
-            pass
-    finish_attempt(rd, who, attempt, status, final, {
-        "model": MODELS[who], "effort": effort_for(s, who), "exit_code": rc, "thread_id": thread_id,
-        "seconds": round(time.monotonic() - began, 1), "ended_at": now(), **({"error": error[:400]} if error else {}),
-    })
+                except subprocess.TimeoutExpired:
+                    size = log.stat().st_size + err.stat().st_size
+                    if size != last_size:
+                        last_size, last_change = size, time.monotonic()
+                    if time.monotonic() - read_at >= TICK_SECONDS:
+                        # One reading a minute, for anyone who wants to see how a pass went.
+                        read_at = time.monotonic()
+                        with open(rd / f"{who}.a{attempt}.monitor.log", "a") as fh:
+                            fh.write(f"{now()} bytes={size} quiet={int(read_at - last_change)}s "
+                                     f"elapsed={int(read_at - began)}s\n")
+                    if time.monotonic() - began >= CAP_SECONDS:
+                        status = "timeout"
+                    elif time.monotonic() - last_change >= SILENCE_SECONDS:
+                        status = "stalled"
+                    if status:
+                        stop_child()
+                        rc = proc.wait()
+                        break
+        error = ""
+        if status is None and rc != 0 and not (final.exists() and final.read_text().strip()):
+            error = failure_message(log)
+            status = "limit" if LIMIT_RE.search(error) else "crash"
+        thread_id = ""
+        if log.exists():
+            with open(log) as fh:
+                first = fh.readline()
+            try:
+                thread_id = json.loads(first).get("thread_id", "")
+            except ValueError:
+                pass
+        status = finish_attempt(rd, who, attempt, status, final, {
+            "model": MODELS[who], "effort": effort_for(s, who), "exit_code": rc, "thread_id": thread_id,
+            "seconds": round(time.monotonic() - began, 1), "ended_at": now(), **({"error": error[:400]} if error else {}),
+        })
+        tries += 1
+        row = garbled_in_a_row(attempts(rd, who))
+        if status != "garbled" or row >= GARBLED_TRIES:
+            sys.exit(0 if status == "ok" else 1)
+        print(f"{label(who, rd)}: Garbled answer {row} of {GARBLED_TRIES}, so it runs again on the same tier.",
+              flush=True)
 
 
 def codex_all_slices(a, rd, who):
@@ -1322,8 +1344,12 @@ def cmd_claude_result(a):
         die(f"Answer file not found: {answer}")
     final = rd / f"{who}.a{attempt}.final.md"
     shutil.copyfile(answer, final)
-    finish_attempt(rd, who, attempt, None, final,
-                   {"model": AGENT_MODEL[who], "effort": effort_for(s, who), "seconds": a.seconds, "ended_at": now()})
+    status = finish_attempt(rd, who, attempt, None, final, {
+        "model": AGENT_MODEL[who], "effort": effort_for(s, who), "seconds": a.seconds, "ended_at": now()})
+    if status == "garbled" and garbled_in_a_row(attempts(rd, who)) < GARBLED_TRIES:
+        print(f"Garbled answer {garbled_in_a_row(attempts(rd, who))} of {GARBLED_TRIES}: Spawn a fresh Agent for "
+              f"{label(who, rd)} with the same prompt and record its answer.")
+    sys.exit(0 if status == "ok" else 1)
 
 
 def cmd_barrier(a):
@@ -1334,8 +1360,9 @@ def cmd_barrier(a):
     for who, status in statuses.items():
         print(f"{who}: {status}")
     if "garbled" in statuses.values():
-        print("A garbled answer is the model failing. Start nothing more: Ask the owner whether to retry, go on "
-              "without that reviewer, replace it with another model, or stop (SKILL.md, One round, step 4).")
+        print("A garbled answer is the model failing. Once a pass has had its " + str(GARBLED_TRIES) + " tries, "
+              "start nothing more: Ask the owner whether to go on without that reviewer, replace it with another "
+              "model, or stop (SKILL.md, One round, step 4).")
     if all(answered(status) for status in statuses.values()):
         if part_names(rd):
             write_answers(rd, panel(s))
@@ -2034,7 +2061,7 @@ def main():
         c.add_argument("--reviewer", required=True, choices=list(MODELS))
         c.add_argument("--slice", help=slice_help + "; without it, every slice")
         c.add_argument("--after-garbled", action="store_true",
-                       help="Rerun a reviewer whose last answer was garbled, once the owner has said to retry")
+                       help="One more try for a pass that was garbled three times, once the owner has said so")
         if name == "codex":
             c.add_argument("--standard-tier", action="store_true", help="Leave out the priority (fast) service tier. Only when the owner asks: the tier is their choice")
         c.set_defaults(fn=fn)
@@ -2044,7 +2071,7 @@ def main():
     c.add_argument("--seconds", type=float, required=True)
     c.add_argument("--file")
     c.add_argument("--after-garbled", action="store_true",
-                   help="Record a fresh answer after a garbled one, once the owner has said to retry")
+                   help="One more answer for a pass that was garbled three times, once the owner has said so")
     c.set_defaults(fn=cmd_claude_result)
     c = sub.add_parser("ages", help="Date findings with git blame; writes nothing")
     c.add_argument("--run", help="A run folder to read instead of this repo's current run")
