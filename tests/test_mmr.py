@@ -839,6 +839,8 @@ def status_tests(tmp, env, intent):
     check("mmr monitor" not in skill and "Start no Monitor beside it" in skill and "mmr migrate" not in skill
           and "mmr reread" not in skill and "started before" not in skill,
           "the skill starts no monitor and has no steps for older runs")
+    check("Every rerun and retry keeps it, so never add `--standard-tier` on your own" in skill
+          and "on the same speed tier as before" in skill, "a rerun or retry keeps the speed tier the owner chose")
     check(all(word in skill for word in ("`garbled`", "--after-garbled", "mmr drop --reviewer",
                                          "mmr replace --reviewer", "Start nothing more")),
           "the skill stops on a garbled answer and asks the owner how to go on")

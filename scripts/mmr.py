@@ -2036,7 +2036,7 @@ def main():
         c.add_argument("--after-garbled", action="store_true",
                        help="Rerun a reviewer whose last answer was garbled, once the owner has said to retry")
         if name == "codex":
-            c.add_argument("--standard-tier", action="store_true", help="Leave out the priority (fast) service tier")
+            c.add_argument("--standard-tier", action="store_true", help="Leave out the priority (fast) service tier. Only when the owner asks: the tier is their choice")
         c.set_defaults(fn=fn)
     c = sub.add_parser("claude-result")
     c.add_argument("--reviewer", choices=list(AGENT_MODEL), help="Needed when the run has 2+ Claude reviewers")
