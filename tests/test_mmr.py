@@ -424,6 +424,9 @@ def slice_tests(tmp, env, intent):
           "the whole pass gets the whole diff")
     check("Claude Agent opus whole: model opus" in out and "Claude Agent opus s1" not in out
           and f"runs all {len(mine)} passes" in out, "next lists one Claude Agent")
+    check("Task names, to use unchanged as each Bash or Agent description:" in out
+          and f"  Terra: Code round 1, {len(mine)} slices" in out and "  Opus: Code round 1\n" in out,
+          "next names each reviewer's task, reviewer first, with the slice count for Codex")
     code, out = mmr("codex", "--reviewer", "terra", "--slice", "whole")
     check(code == 1 and "terra has no pass on whole" in out, "Codex can't take the whole pass")
     code, out = mmr("codex", "--reviewer", "terra")
@@ -803,8 +806,11 @@ def status_tests(tmp, env, intent):
     state = json.loads((run / "run.json").read_text())
     check("handoff_rounds" not in state and "handoffs" not in state, "new runs store no hand-off settings")
     check(mmr("status")[1].rstrip().endswith("Next: mmr.py next --phase code"), "status names the next step")
-    check(mmr("next", "--phase", "code")[0] == 0, "status round 1")
-    check("Next: Finish round 1: Start any reviewer" in mmr("status")[1], "status names an open round's step")
+    code, out = mmr("next", "--phase", "code")
+    check(code == 0 and "  Terra: Code round 1\n  Opus: Code round 1\n" in out, "next prints the task names")
+    out = mmr("status")[1]
+    check("Next: Finish round 1: Start any reviewer" in out and "  Terra: Code round 1\n" in out,
+          "status names an open round's step and its task names")
     outs = [round_(1, "three")[1]]
     for n, text in ((2, "four"), (3, "five"), (4, "six"), (5, "seven"), (6, "eight"), (7, "nine"), (8, "ten"),
                     (9, "eleven")):
@@ -845,6 +851,9 @@ def status_tests(tmp, env, intent):
                                          "mmr replace --reviewer", "start nothing more",
                                          "retries a garbled Codex pass twice by itself")),
           "the skill retries a garbled answer twice, then stops and asks the owner how to go on")
+    check(all(word in skill for word in ("`Task names`", "`Terra: Code round 3`", "`, rerun`",
+                                         "`Tests: Round <N> fix`", "`Tests: Full suite`")),
+          "the skill gives one naming standard for a review's tasks")
     check(all(word in skill for word in ("`limit`", "--allow-merges", "--known-failures", "--note-file",
                                          "`Last allowed round`", "read your own fix diff")),
           "the skill covers usage limits, merges, failing tests, notes, last rounds and the fix re-read")

@@ -1172,6 +1172,7 @@ def cmd_next(a):
     else:
         print(f"Prompt: {rd / 'prompt.md'}")
     print(settings_line(s))
+    print_task_names(rd, s, n, phase)
     for who in panel(s):
         if who in rest:
             print(f"{who}: No pass this round. From full sweep {s['codex_sweeps_from']} on, only "
@@ -1608,6 +1609,24 @@ def next_step(run, s):
     return "Done steps."
 
 
+def task_names(rd, s, n, phase):
+    """The name of each reviewer's task in the owner's task list, reviewer first, so every review reads the
+    same there. The list cuts names off at about 28 characters."""
+    out = []
+    for who in panel(s):
+        mine = pass_dirs(rd, who)
+        if mine:
+            out.append(f"{who.capitalize()}: {phase.capitalize()} round {n}"
+                       + (f", {len(mine)} slices" if who in MODELS and len(mine) > 1 else ""))
+    return out
+
+
+def print_task_names(rd, s, n, phase):
+    print("Task names, to use unchanged as each Bash or Agent description:")
+    for name in task_names(rd, s, n, phase):
+        print(f"  {name}")
+
+
 def cmd_status(a):
     run, s = load(a.repo)
     print(f"Run: {run}")
@@ -1629,6 +1648,7 @@ def cmd_status(a):
                 print(f"  {who}: no pass this round")
             for pd in pass_dirs(rd, who):
                 print(f"  {label(who, pd)}: {reviewer_status(pd, who)}")
+        print_task_names(rd, s, s["open_round"], read_json(rd / "round.json")["phase"])
     print(f"Next: {next_step(run, s)}")
 
 
