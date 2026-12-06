@@ -92,7 +92,7 @@ def location_tests(tmp, env, intent):
     (repo1 / "a.txt").write_text("three\n")
     g(repo1, "commit", "-qam", "three")
     for repo in (wt1, wt2, repo1):
-        check(mmr(repo, "init", "--base", "main", "--intent-file", str(intent))[0] == 0, "init in place")
+        check(mmr(repo, "init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0, "init in place")
     runs = [latest_run(r, env) for r in (wt1, wt2, repo1)]
     check(len({r.parent for r in runs}) == 3, "one folder per repo and worktree")
     check(all(r.parent.parent == runs_home for r in runs), "runs are under the runs home")
@@ -110,7 +110,7 @@ def location_tests(tmp, env, intent):
     prompt.write_text(prompt.read_text().replace(str(new_run), str(old_run)))
     code, out = mmr(wt2, "status")
     check(code == 0 and str(old_run) in out and "Old location" in out, "old run still reads")
-    code, out = mmr(wt2, "init", "--base", "main", "--intent-file", str(intent))
+    code, out = mmr(wt2, "init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))
     check(code == 1 and "unfinished" in out, "init sees the old unfinished run")
     pid = old_run / "rounds" / "01" / "terra.a1.pid"
     pid.write_text(str(os.getpid()))
@@ -173,8 +173,8 @@ def start_gate_tests(tmp, env, intent):
         return r.stdout.strip()
 
     def init(repo, *args):
-        r = subprocess.run([sys.executable, MMR, "--repo", str(repo), "init", "--intent-file", str(intent),
-                            *args], capture_output=True, text=True, env={**env, **GIT_ID}, timeout=60)
+        r = subprocess.run([sys.executable, MMR, "--repo", str(repo), "init", "--reviewers", "terra,opus",
+                            "--intent-file", str(intent), *args], capture_output=True, text=True, env={**env, **GIT_ID}, timeout=60)
         return r.returncode, r.stdout + r.stderr
 
     def state(repo):
@@ -344,7 +344,7 @@ def slice_tests(tmp, env, intent):
     for p in paths:
         (repo / p).write_text("".join(f"{p} changed line {i}\n" for i in range(30)))
     g("commit", "-qam", "change")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), e=small)
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), e=small)
     check(code == 0, "split run starts")
     run = latest_run(repo, env)
     check(json.loads((run / "run.json").read_text())["slices"] == {"over": 2000, "max": 1500, "in_slice": True},
@@ -406,7 +406,7 @@ def slice_tests(tmp, env, intent):
 
     # By default a split round gives Codex the slices and each Claude reviewer one whole-diff pass.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "whole-pass run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "whole-pass run")
     run = latest_run(repo, env)
     code, out = mmr("next", "--phase", "code")
     rd = run / "rounds" / "01"
@@ -447,7 +447,7 @@ def slice_tests(tmp, env, intent):
 
     # A panel with only Codex reviewers has no whole pass.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new", "--spec", "terra", e=small)[0] == 0,
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", "--spec", "terra", e=small)[0] == 0,
           "Codex-only split run")
     run = latest_run(repo, env)
     code, out = mmr("next", "--phase", "code")
@@ -457,7 +457,7 @@ def slice_tests(tmp, env, intent):
 
     # From full sweep 2 on, Codex reviewers take every slice and Claude reviewers sit out: No whole pass.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "split sweep run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "split sweep run")
     run = latest_run(repo, env)
     check(mmr("next", "--phase", "code")[0] == 0, "split sweep 1")
     rd = run / "rounds" / "01"
@@ -486,7 +486,7 @@ def slice_tests(tmp, env, intent):
 
     # A failed slice: the monitor reports it and the rest, and only that slice reruns.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "failing split run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "failing split run")
     check(mmr("next", "--phase", "code")[0] == 0, "failing split round")
     modes.write_text("crash")
     check(mmr("codex", "--reviewer", "terra", "--slice", "s1")[0] == 1, "s1 crashes")
@@ -504,7 +504,7 @@ def slice_tests(tmp, env, intent):
 
     # A run saved before slices never splits.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "second split run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "second split run")
     run = latest_run(repo, env)
     state = json.loads((run / "run.json").read_text())
     state.pop("slices")
@@ -514,7 +514,7 @@ def slice_tests(tmp, env, intent):
 
     # A run saved before in_slice keeps the older slice prompt.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "older slice run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "older slice run")
     run = latest_run(repo, env)
     state = json.loads((run / "run.json").read_text())
     state["slices"].pop("in_slice")
@@ -527,7 +527,7 @@ def slice_tests(tmp, env, intent):
 
     # A split Docs round asks each slice for false text in its own files.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "split docs run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", e=small)[0] == 0, "split docs run")
     run = latest_run(repo, env)
     state = json.loads((run / "run.json").read_text())
     state["phases"]["code"] = "converged"
@@ -577,7 +577,7 @@ def sweep_tests(tmp, env, intent):
     g("commit", "-qm", "base")
     g("checkout", "-qb", "feature")
     edit({i: f"c1 {i}" for i in range(3, 11)}, "c1")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent))[0] == 0, "sweep run starts")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0, "sweep run starts")
     run = latest_run(repo, env)
     state = json.loads((run / "run.json").read_text())
     check(state["full_sweeps"] == 4 and state["sweep_min_old"] == 2 and state["codex_sweeps_from"] == 2,
@@ -694,7 +694,7 @@ def sweep_tests(tmp, env, intent):
 
     # A run whose last sweep is HEAD has nothing for Final to check.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "quiet run starts")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "quiet run starts")
     run = latest_run(repo, env)
     for n, phase in ((1, "code"), (2, "docs")):
         if phase == "docs":
@@ -712,7 +712,7 @@ def sweep_tests(tmp, env, intent):
     # New runs: Another sweep needs 2+ accepted P0/P1 on old code (swept or older than the branch),
     # and from sweep 2 on only Codex reviewers sweep.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "sweep-rule run starts")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "sweep-rule run starts")
     run = latest_run(repo, env)
     code, out = mmr("next", "--phase", "code")
     check(code == 0 and "Claude Agent opus:" in out and "No pass" not in out, "sweep 1 has every reviewer")
@@ -794,7 +794,7 @@ def status_tests(tmp, env, intent):
     g("checkout", "-qb", "feature")
     (repo / "a.txt").write_text("two\n")
     g("commit", "-qam", "two")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent))
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))
     check(code == 0 and out.rstrip().endswith("Next: mmr.py next --phase code") and "and-off" not in out,
           "init names the first round and asks for no hand-off")
     run = latest_run(repo, env)
@@ -879,7 +879,7 @@ def wake_and_docs_tests(tmp, env, intent):
     g("checkout", "-qb", "feature")
     (repo / "a.txt").write_text("two\n")
     g("commit", "-qam", "two")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent))[0] == 0, "wake-docs run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0, "wake-docs run")
     run = to_docs()
 
     # A reading is a minute apart, but the monitor still ends within seconds of its runner.
@@ -919,7 +919,7 @@ def wake_and_docs_tests(tmp, env, intent):
 
     # With no room for Final after it, the last Docs round keeps refusing a fix.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "tight run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "tight run")
     run = latest_run(repo, env)
     state = json.loads((run / "run.json").read_text())
     state["max_rounds"] = 5
@@ -953,7 +953,7 @@ def legacy_findings_tests(tmp, env, intent):
     g("checkout", "-qb", "feature")
     (repo / "a.txt").write_text("two\n")
     g("commit", "-qam", "two")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent))[0] == 0, "legacy run starts")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0, "legacy run starts")
     run = latest_run(repo, env)
     old_cols = ["id", "round", "phase", "reviewers", "sev", "loc", "status", "summary", "note"]
     (run / "findings.tsv").write_text("\t".join(old_cols) + "\n" + "R0-1\t0\tcode\tterra\tP1\ta.txt:1\trejected\tOld\tOld\n")
@@ -1120,12 +1120,12 @@ def main():
     sh("git", "init", "-q", "-b", "main")
     commit("one\n", "one")
     sh("git", "checkout", "-qb", "feature")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent))
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))
     check(code == 1 and "Nothing to review" in out, "refuses empty diff")
     commit("two\n", "two")
-    check(mmr("init", "--base", "main")[0] == 1, "refuses missing intent")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent))[0] == 0, "init")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent))[0] == 1, "refuses second run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main")[0] == 1, "refuses missing intent")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0, "init")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 1, "refuses second run")
     # Every reviewer sweeps in this run, as in runs saved before codex_sweeps_from, so round 2 can merge two.
     state = json.loads((run_dir() / "run.json").read_text())
     state.pop("codex_sweeps_from")
@@ -1242,7 +1242,7 @@ def main():
     check(state["finished"] is True, "run finished")
 
     # Second run: caps, crash, time cap, rerun limit, monitor.
-    check(mmr("init", "--base", "main", "--intent-file", str(intent))[0] == 0, "new run after finish")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0, "new run after finish")
     state = json.loads((run_dir() / "run.json").read_text())
     state.pop("reviewers")  # Sol's panel, for the two-Codex scenarios below.
     check(state["caps"]["code"] == 20 and state["max_rounds"] == 26, "new runs store Code 20 and limit 26")
@@ -1287,7 +1287,7 @@ def main():
 
     # A silent reviewer is stopped at the silence limit, well before the total cap.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "third run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "third run")
     check(mmr("next", "--phase", "code")[0] == 0, "third run round")
     code, out = mmr("codex", "--reviewer", "sol")
     check(code == 1 and "isn't a reviewer" in out, "new runs refuse Sol")
@@ -1301,7 +1301,7 @@ def main():
 
     # A saved answer that only an older parser refused: re-read it, with no reviewer run.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "fourth run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "fourth run")
     check(mmr("next", "--phase", "code")[0] == 0, "fourth run round")
     code, out = mmr("reread", "--reviewer", "terra")
     check(code == 1 and "no malformed" in out, "nothing to re-read yet")
@@ -1336,7 +1336,7 @@ def main():
 
     # A Codex exit error after a full answer keeps the paid-for answer.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "fifth run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "fifth run")
     check(mmr("next", "--phase", "code")[0] == 0, "fifth run round")
     modes.write_text("late-crash")
     code, out = mmr("codex", "--reviewer", "terra")
@@ -1344,7 +1344,7 @@ def main():
 
     # A run from before Sol was dropped finishes with its three reviewers.
     mmr("stop", "--reason", "Next scenario.")
-    check(mmr("init", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "sixth run")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "sixth run")
     state = json.loads((run_dir() / "run.json").read_text())
     state.pop("reviewers")
     (run_dir() / "run.json").write_text(json.dumps(state))
@@ -1362,13 +1362,13 @@ def main():
 
     # Picker options: reviewers, fast mode and round limit are saved with the run.
     mmr("stop", "--reason", "Next scenario.")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new", "--reviewers", "bogus")
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", "--reviewers", "bogus")
     check(code == 1 and "--reviewers" in out, "unknown reviewer refused")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new", "--max-rounds", "0")
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", "--max-rounds", "0")
     check(code == 1 and "--max-rounds" in out, "bad round limit refused")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new",
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new",
                     "--reviewers", "astra,terra", "--fast", "off", "--max-rounds", "2")
-    check(code == 0 and "Reviewers astra (max, standard), terra (max, standard); round limit 2" in out,
+    check(code == 0 and "Reviewers astra (xhigh, standard), terra (max, standard); round limit 2" in out,
           "options saved")
     check(mmr("next", "--phase", "code")[0] == 0, "options run round 1")
     modes.write_text("clean")
@@ -1395,15 +1395,15 @@ def main():
 
     # Fast mode per Codex reviewer.
     mmr("stop", "--reason", "Next scenario.")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new",
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new",
                     "--reviewers", "terra,claude", "--fast", "claude")
     check(code == 1 and "--fast" in out, "fast mode refused for Claude")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new",
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new",
                     "--reviewers", "terra,claude", "--fast", "sol")
     check(code == 1 and "--fast" in out, "fast mode refused for an unchosen reviewer")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new",
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new",
                     "--reviewers", "terra,claude,astra", "--fast", "astra", "--max-rounds", "6")
-    check(code == 0 and "Reviewers terra (max, standard), opus (xhigh), astra (max, fast); round limit 6" in out,
+    check(code == 0 and "Reviewers terra (max, standard), opus (xhigh), astra (xhigh, fast); round limit 6" in out,
           "per-model fast mode saved")
     check(mmr("next", "--phase", "code")[0] == 0, "per-model run round 1")
     modes.write_text("clean clean")
@@ -1414,7 +1414,7 @@ def main():
     flags = Path(str(modes) + ".args").read_text()
     check("-m gpt-6.1-terra" in flags and "service_tier" not in flags, "Terra runs standard")
     mmr("stop", "--reason", "Next scenario.")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new",
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new",
                     "--reviewers", "terra,claude,sol", "--fast", "on")
     check(code == 0 and "terra (max, fast), opus (xhigh), sol (max, fast)" in out,
           "fast on covers every Codex reviewer")
@@ -1430,10 +1430,10 @@ def main():
     # Effort per reviewer, and Luna.
     mmr("stop", "--reason", "Next scenario.")
     for bad in ("terra=ultra", "claude=bogus", "astra=max", "terra"):
-        code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new",
+        code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new",
                         "--reviewers", "terra,claude,luna", "--effort", bad)
         check(code == 1 and "--effort" in out, f"bad effort refused: {bad}")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new",
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new",
                     "--reviewers", "terra,claude,luna", "--effort", "terra=high, claude=xhigh",
                     "--fast", "luna")
     check(code == 0 and "terra (high, standard), opus (xhigh), luna (max, fast)" in out, "efforts saved")
@@ -1458,8 +1458,11 @@ def main():
                                                      "(Code 20, Docs 2, Final 2, Spare 2)",
         "terra:fast opus": "Reviewers terra (max, fast), opus (xhigh); round limit 26",
         "terra:high astra:max": "Reviewers terra (high, standard), astra (max, standard); round limit 26",
-        "": "Reviewers terra (max, standard), opus (xhigh); round limit 26",
-        "code:35": "Reviewers terra (max, standard), opus (xhigh); round limit 41 (Code 35, Docs 2, Final 2, Spare 2)",
+        "": "Reviewers terra (max, standard), astra (xhigh, standard); round limit 26",
+        "code:35": "Reviewers terra (max, standard), astra (xhigh, standard); round limit 41 "
+                   "(Code 35, Docs 2, Final 2, Spare 2)",
+        "astra terra": "Reviewers astra (xhigh, standard), terra (max, standard); round limit 26",
+        "astra:max:fast": "Reviewers astra (max, fast); round limit 26",
         "terra code:50 spare:6": "round limit 60 (Code 50, Docs 2, Final 2, Spare 6)",
         "Terra:MAX:Fast, Opus": "Reviewers terra (max, fast), opus (xhigh); round limit 26",
         "terra:max opus:xhigh luna:low:fast spare:6.": "luna (low, fast); round limit 30",
@@ -1479,18 +1482,30 @@ def main():
     code, out = mmr("options", "rounds:12")
     check(code == 1 and "code:<20-50>" in out, "rounds: points to code: and spare:")
     mmr("stop", "--reason", "Next scenario.")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new", "--spec", "astra:high sol:fast")
+    plain = [sys.executable, MMR, "--repo", str(repo), "init", "--base", "main", "--intent-file", str(intent), "--new"]
+    for extra, want, label in (
+            ([], "Reviewers terra (max, standard), astra (xhigh, standard); round limit 26",
+             "init with no options starts the default panel, at standard speed"),
+            (["--spec", ""], "Reviewers terra (max, standard), astra (xhigh, standard); round limit 26",
+             "an empty --spec starts the default panel"),
+            (["--fast", "terra"], "Reviewers terra (max, fast), astra (xhigh, standard)",
+             "--fast turns fast mode on for the default panel's reviewers"),
+            (["--reviewers", "astra,terra"], "Reviewers astra (xhigh, standard), terra (max, standard)",
+             "--reviewers alone runs at standard speed, with each model's own effort")):
+        r = subprocess.run(plain + extra, capture_output=True, text=True, env=env, timeout=60)
+        check(r.returncode == 0 and want in r.stdout, label)
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", "--spec", "astra:high sol:fast")
     check(code == 0 and "Reviewers astra (high, standard), sol (max, fast); round limit 26" in out, "init takes --spec")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new", "--spec", "opus:fast")
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", "--spec", "opus:fast")
     check(code == 1 and "Codex models only" in out, "init refuses a bad --spec")
     mmr("stop", "--reason", "Next scenario.")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new")
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")
     check(code == 0 and "Reviewers terra (max, standard), opus (xhigh); round limit 26" in out,
           "plain init uses the new defaults, with fast mode off")
 
     # Several Claude reviewers, each its own Agent model.
     mmr("stop", "--reason", "Next scenario.")
-    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--new",
+    code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new",
                     "--spec", "opus:high fable sonnet:low code:35 spare:4")
     check(code == 0 and "Reviewers opus (high), fable (xhigh), sonnet (low); round limit 43" in out,
           "Claude-only panel saved")
@@ -1520,9 +1535,9 @@ def main():
 
     # Runs started in the same second get distinct folders.
     mmr("stop", "--reason", "Next scenario.")
-    first = mmr("init", "--base", "main", "--intent-file", str(intent), "--new")
+    first = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")
     mmr("stop", "--reason", "Next scenario.")
-    second = mmr("init", "--base", "main", "--intent-file", str(intent), "--new")
+    second = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")
     runs = [[l for l in out.splitlines() if l.startswith("Run:")] for _, out in (first, second)]
     check(first[0] == 0 and second[0] == 0 and runs[0] and runs[0] != runs[1], "back-to-back runs both start")
     picker_tests(tmp)

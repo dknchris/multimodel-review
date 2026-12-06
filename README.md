@@ -2,6 +2,10 @@
 
 A Claude Code skill that reviews the current branch with several models. Codex reviewers and fresh Claude reviewers read the same commit, and your Claude Code session is the only fixer. A run goes through Code, Cleanup, Docs and Final phases, with round caps, and ends with a report.
 
+![The options picker as it opens: Terra at max effort and Astra at xhigh, both at standard speed, with a Standard review length of Code 20, Docs 2, Final 2 and Spare 2.](assets/picker.png)
+
+`/multimodel-review pick` opens this picker, shown here with the defaults.
+
 ## Install
 
 ```bash
@@ -13,7 +17,7 @@ It needs Python 3, git and the Codex CLI.
 
 ## Use
 
-- `/multimodel-review` starts the default panel: `terra:max opus:xhigh code:20 spare:2`. Fast mode is off unless you add `:fast`, because it draws more Codex usage.
+- `/multimodel-review` starts the default panel: `terra:max astra:xhigh code:20 spare:2`. Fast mode is off unless you add `:fast`, because it draws more Codex usage.
 - `/multimodel-review astra:high fable sol:fast code:35` starts your own panel. Each reviewer is `name[:effort][:fast]`, and effort is low, medium, high, xhigh or max.
 - Reviewers: Codex terra, astra, sol and luna, and Claude opus (Opus 5.5), fable (Fable 5.2), sonnet (Sonnet 5.5) and haiku (Haiku 5.5). Fast mode is for the Codex models only.
 - `code:<20-50>` caps the Code phase (default 20), and `spare:<2-6>` adds rounds for re-checks after a device test (default 2). Docs and Final get 2 rounds each. Each phase ends at its first clean round.

@@ -27,14 +27,15 @@ RUNS_HOME = Path(os.environ.get("MMR_RUNS_HOME", Path.home() / ".claude" / "mult
 MODELS = {"terra": "gpt-6.1-terra", "astra": "gpt-6.2-astra", "sol": "gpt-6.2-sol", "luna": "gpt-6-luna"}
 # Claude reviewers run as the multimodel-reviewer Agent with this model. "claude" is the Opus reviewer of older runs.
 AGENT_MODEL = {"opus": "opus", "fable": "fable", "sonnet": "sonnet", "haiku": "haiku", "claude": "opus"}
-REVIEWERS = ["terra", "opus"]  # Default panel.
-ALL_REVIEWERS = ["terra", "opus", "fable", "astra", "sol", "sonnet", "haiku", "luna"]  # Picker order.
+ALL_REVIEWERS = ["terra", "astra", "opus", "fable", "sol", "sonnet", "haiku", "luna"]  # Picker order.
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]  # Codex "ultra" delegates to subagents, which stay off.
 OLD_REVIEWERS = ["sol", "terra", "claude"]  # Runs from before Sol was dropped keep their panel.
 EFFORT = os.environ.get("MMR_EFFORT", "max")  # Default Codex effort; a run's own choice wins.
 CLAUDE_EFFORT = "xhigh"  # New runs; runs saved without an effort used high for Claude.
-# Fast mode (priority tier) is off unless asked for: It draws more Codex usage per pass.
-DEFAULT_SPEC = "terra:max opus:xhigh"
+MODEL_EFFORT = {"astra": "xhigh"}  # A reviewer whose own default effort differs from its kind's.
+# The panel of a run started with no options. Fast mode (priority tier) is off unless asked for: It draws
+# more Codex usage per pass.
+DEFAULT_SPEC = "terra:max astra:xhigh"
 CODEX = os.environ.get("MMR_CODEX_BIN", "codex")
 CAP_SECONDS = int(os.environ.get("MMR_CAP_SECONDS", "3600"))
 SILENCE_SECONDS = int(os.environ.get("MMR_SILENCE_SECONDS", "600"))
@@ -164,6 +165,11 @@ def is_fast(s, who):
     """Older runs store one bool for every Codex reviewer; newer runs list the fast ones."""
     f = s.get("fast", True)
     return f if isinstance(f, bool) else who in f
+
+
+def default_effort(who):
+    """The effort a reviewer gets when none is given."""
+    return MODEL_EFFORT.get(who) or (EFFORT if who in MODELS else CLAUDE_EFFORT)
 
 
 def effort_for(s, who):
@@ -498,7 +504,7 @@ def parse_spec(text):
         if who in reviewers:
             raise ValueError(f"{tok}: {name} is listed twice.")
         reviewers.append(who)
-        effort[who] = EFFORT if who in MODELS else CLAUDE_EFFORT
+        effort[who] = default_effort(who)
         given = False
         for part in parts:
             if part == "fast" and who not in MODELS:
@@ -573,21 +579,25 @@ def cmd_picker(a):
 
 
 def init_flags(a):
-    """The older flag form, kept for scripts and tests: --reviewers, --effort, --fast, --max-rounds."""
-    reviewers = list(dict.fromkeys("opus" if r.strip() == "claude" else r.strip()
-                                   for r in a.reviewers.split(",") if r.strip()))
-    if not reviewers or set(reviewers) - set(ALL_REVIEWERS):
-        die(f"--reviewers takes a comma-separated list from: {', '.join(ALL_REVIEWERS)}")
+    """The older flag form, kept for scripts and tests: --reviewers, --effort, --fast, --max-rounds.
+    Without --reviewers it starts from the default panel."""
+    if a.reviewers is None:
+        reviewers, effort, fast, _, _ = parse_spec(DEFAULT_SPEC)
+    else:
+        reviewers = list(dict.fromkeys("opus" if r.strip() == "claude" else r.strip()
+                                       for r in a.reviewers.split(",") if r.strip()))
+        if not reviewers or set(reviewers) - set(ALL_REVIEWERS):
+            die(f"--reviewers takes a comma-separated list from: {', '.join(ALL_REVIEWERS)}")
+        effort, fast = {r: default_effort(r) for r in reviewers}, []
     if not 1 <= a.max_rounds <= MAX_LIMIT:
         die(f"--max-rounds must be 1 to {MAX_LIMIT}.")
     codex = [r for r in reviewers if r in MODELS]
     if a.fast in ("on", "off"):
         fast = codex if a.fast == "on" else []
-    else:
+    elif a.fast is not None:
         fast = list(dict.fromkeys(r.strip() for r in a.fast.split(",") if r.strip()))
         if set(fast) - set(codex):
             die(f"--fast takes on, off, or a comma-separated list of this run's Codex reviewers: {', '.join(codex)}")
-    effort = {r: EFFORT if r in MODELS else CLAUDE_EFFORT for r in reviewers}
     for item in filter(None, (i.strip() for i in (a.effort or "").split(","))):
         who, _, level = (part.strip() for part in item.partition("="))
         who = "opus" if who == "claude" else who
@@ -1792,12 +1802,13 @@ def main():
     c.add_argument("--trailer")
     c.add_argument("--leave-out", action="append", default=[])
     c.add_argument("--allow-flagged", action="store_true")
-    c.add_argument("--fast", default="off",
-                   help="Codex priority (fast) tier: on, off, or the Codex reviewers that run fast (terra,luna)")
+    c.add_argument("--fast",
+                   help="Codex priority (fast) tier: on, off, or the Codex reviewers that run fast (terra,luna). "
+                        "Default: off")
     c.add_argument("--effort", help="Per-reviewer effort, such as terra=max,opus=high")
-    c.add_argument("--reviewers", default=",".join(REVIEWERS))
+    c.add_argument("--reviewers", help="Comma-separated reviewers. Default: the default panel")
     c.add_argument("--max-rounds", type=int, default=HARD_STOP)
-    c.add_argument("--spec", help='Typed options, such as "terra:max:fast opus:xhigh code:20 spare:2"; replaces the flags above')
+    c.add_argument("--spec", help='Typed options, such as "terra:max:fast astra:xhigh code:20 spare:2"; replaces the flags above')
     c.set_defaults(fn=cmd_init)
     c = sub.add_parser("options")
     c.add_argument("spec", nargs="?", default="")
