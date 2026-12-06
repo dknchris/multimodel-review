@@ -153,6 +153,11 @@ def panel(s):
     return s.get("reviewers", OLD_REVIEWERS)
 
 
+def everyone(s):
+    """The panel, plus the reviewers that left the run on the owner's say, for the stats."""
+    return list(dict.fromkeys(panel(s) + s.get("former", [])))
+
+
 def max_rounds(s):
     return s.get("max_rounds", OLD_HARD_STOP)
 
@@ -503,7 +508,7 @@ def answered(status):
     return status in ("ok", "skipped")
 
 
-def next_attempt_allowed(rd, who):
+def next_attempt_allowed(rd, who, after_garbled=False):
     done = attempts(rd, who)
     if done and done[-1]["status"] == "ok":
         die(f"{who} already has a valid result for this round.")
@@ -517,6 +522,10 @@ def next_attempt_allowed(rd, who):
     if len(done) - len(counted) >= MAX_LIMIT_FAILS:
         die(f"{who} hit the Codex usage limit {len(done) - len(counted)} times on this pass. Don't rerun it "
             "again: Tell the owner when the limit resets, and ask whether to wait or stop.", 4)
+    if done and done[-1]["status"] == "garbled" and not after_garbled:
+        die(f"{who}'s last answer was garbled. That is the model failing, so ask the owner before anything else: "
+            f"Retry once (add --after-garbled), go on without {who} (mmr.py drop), replace it with another "
+            "model (mmr.py replace), or stop (mmr.py stop).")
     return len(done) + 1  # Every attempt keeps its own files, counted or not.
 
 
@@ -524,7 +533,7 @@ def finish_attempt(rd, who, n, status, final_path, extra):
     text = final_path.read_text() if final_path.exists() else ""
     ok, findings, problems = parse_final(text)
     if status is None:
-        status = "ok" if ok else "malformed"
+        status = "ok" if ok else "garbled" if problems[0].startswith("Unreadable") else "malformed"
     meta = {"reviewer": who, "attempt": n, "status": status,
             "findings": len(findings), "problems": problems[:5], **extra}
     write_json(rd / f"{who}.a{n}.meta.json", meta)
@@ -1193,7 +1202,7 @@ def cmd_codex(a):
     rd = part_dir(round_dir(run, n), a.slice)
     if a.slice and rd not in pass_dirs(round_dir(run, n), who):
         not_assigned(round_dir(run, n), who, rd)
-    attempt = next_attempt_allowed(rd, who)
+    attempt = next_attempt_allowed(rd, who, a.after_garbled)
     log = rd / f"{who}.a{attempt}.jsonl"
     err = rd / f"{who}.a{attempt}.err"
     final = rd / f"{who}.a{attempt}.final.md"
@@ -1307,7 +1316,7 @@ def cmd_claude_result(a):
     rd = part_dir(top_rd, a.slice or (mine[0].name if part_names(top_rd) and len(mine) == 1 else None))
     if part_names(top_rd) and rd not in mine:
         not_assigned(top_rd, who, rd)
-    attempt = next_attempt_allowed(rd, who)
+    attempt = next_attempt_allowed(rd, who, a.after_garbled)
     answer = Path(a.file) if a.file else rd / f"{who}.answer.md"
     if not answer.exists():
         die(f"Answer file not found: {answer}")
@@ -1324,6 +1333,9 @@ def cmd_barrier(a):
     statuses = {label(who, pd): reviewer_status(pd, who) for who in panel(s) for pd in pass_dirs(rd, who)}
     for who, status in statuses.items():
         print(f"{who}: {status}")
+    if "garbled" in statuses.values():
+        print("A garbled answer is the model failing. Start nothing more: Ask the owner whether to retry, go on "
+              "without that reviewer, replace it with another model, or stop (SKILL.md, One round, step 4).")
     if all(answered(status) for status in statuses.values()):
         if part_names(rd):
             write_answers(rd, panel(s))
@@ -1494,6 +1506,10 @@ def cmd_close(a):
         "tests": " ".join((a.tests or "").split()), "known_failures": " ".join((a.known_failures or "").split())}])
     s["open_round"] = None
     s["last_reviewed"] = meta["commit"]
+    gone = s.pop("leaving", [])
+    if gone:
+        s["reviewers"] = [w for w in panel(s) if w not in gone]
+        s.setdefault("former", []).extend(gone)
     phases = s["phases"]
     message = f"Next: mmr.py next --phase {phase}"
     if phase == "code":
@@ -1574,6 +1590,8 @@ def cmd_status(a):
     print(f"Phases: {s['phases']}")
     if s["stopped"]:
         print(f"Stopped: {s['stopped']}")
+    if s.get("leaving"):
+        print(f"Leaving when this round closes: {', '.join(s['leaving'])}")
     if s["open_round"]:
         rd = round_dir(run, s["open_round"])
         parts = part_names(rd)
@@ -1587,30 +1605,90 @@ def cmd_status(a):
     print(f"Next: {next_step(run, s)}")
 
 
-def cmd_skip(a):
-    """Go on without one reviewer's failed pass this round, on the owner's OK. A reviewer that keeps failing,
-    or a usage limit the owner won't wait out, then costs one reviewer's read and not the whole run."""
-    run, s = load(a.repo)
-    n = s["open_round"] or die("No open round.")
-    who = a.reviewer
-    if who not in panel(s):
+def leave(run, s, who, reason, joined=None):
+    """Take a reviewer out of the review on the owner's say. Its unanswered passes in the open round are
+    skipped, so the round closes on the answers it has, and it leaves the panel when that round closes.
+    Returns the skipped pass folders."""
+    if who not in panel(s) or who in s.get("leaving", []):
         die(f"{who} isn't a reviewer on this run.")
-    rd = round_dir(run, n)
-    mine = [part_dir(rd, a.slice)] if a.slice else pass_dirs(rd, who)
-    todo = [pd for pd in mine if not answered(reviewer_status(pd, who))]
-    if any(reviewer_status(pd, who) == "running" for pd in todo):
-        die(f"{who} is still running. Wait for it to end first.")
+    n, todo = s["open_round"], []
+    if n:
+        rd = round_dir(run, n)
+        todo = [pd for pd in pass_dirs(rd, who) if not answered(reviewer_status(pd, who))]
+        if any(reviewer_status(pd, who) == "running" for pd in todo):
+            die(f"{who} is still running. Wait for it to end first.")
+        for pd in todo:
+            k = len(attempts(pd, who)) + 1
+            write_json(pd / f"{who}.a{k}.meta.json", {
+                "reviewer": who, "attempt": k, "status": "skipped", "findings": 0, "problems": [reason],
+                "skipped_at": now()})
+            print(f"{label(who, pd)}: skipped for round {n}.")
+        s.setdefault("leaving", []).append(who)
+    else:
+        s["reviewers"] = [w for w in panel(s) if w != who]
+        s.setdefault("former", []).append(who)
+    s.setdefault("changes", []).append({"round": n or s["rounds"], "left": who, "reason": reason, "joined": joined})
+    return todo
+
+
+def cmd_drop(a):
+    """Go on without a reviewer for the rest of the review, on the owner's say: one that answers with noise,
+    keeps failing, or sits behind a usage limit the owner won't wait out."""
+    run, s = load(a.repo)
+    if len([w for w in panel(s) if w not in s.get("leaving", [])]) < 2:
+        die("A review needs at least one reviewer. Replace this one (mmr.py replace) or stop (mmr.py stop).")
+    leave(run, s, a.reviewer, a.reason)
+    save(run, s)
+    print(f"{a.reviewer} is out of the review" + (", from the end of this round" if s["open_round"] else "")
+          + ". The report says so.\n" + settings_line(s))
+
+
+def cmd_replace(a):
+    """Put another model in a reviewer's place, on the owner's say. In the open round the new reviewer takes
+    over the passes the old one left unanswered."""
+    run, s = load(a.repo)
+    try:
+        reviewers, effort, fast, _, _ = parse_spec(a.with_)
+    except ValueError as e:
+        die(str(e))
+    if len(reviewers) != 1 or not a.with_.strip():
+        die("--with takes one reviewer, like sol:max or opus:xhigh.")
+    new = reviewers[0]
+    if new in everyone(s):
+        die(f"{new} is or was already a reviewer on this run.")
+    old, n = a.reviewer, s["open_round"]
+    if n and old in panel(s) and all(answered(reviewer_status(pd, old)) for pd in pass_dirs(round_dir(run, n), old)):
+        die(f"{old} has answered every pass of this round. Replace it once the round is closed.")
+    rd = round_dir(run, n) if n else None
+    if rd and part_names(rd):
+        # A split round names each reviewer's passes, so the new one gets exactly what the old one left.
+        meta = read_json(rd / "round.json")
+        assign = {**{w: [pd.name for pd in pass_dirs(rd, w)] for w in panel(s)}, **meta.get("assign", {})}
+    todo = leave(run, s, old, a.reason, joined=new)
+    at = panel(s).index(old) + 1 if old in panel(s) else len(panel(s))
+    s["reviewers"] = panel(s)[:at] + [new] + panel(s)[at:]
+    s.setdefault("effort", {})[new] = effort[new]
+    if isinstance(s.get("fast"), list) and new in fast:
+        s["fast"].append(new)
+    if rd and part_names(rd):
+        assign[new] = [pd.name for pd in todo]
+        write_json(rd / "round.json", {**meta, "assign": assign})
+    save(run, s)
+    print(f"{new} takes {old}'s place. The report says so.\n" + settings_line(s))
     if not todo:
-        die(f"{who} has no failed or missing pass to skip in this round.")
-    others = [(w, pd) for w in panel(s) for pd in pass_dirs(rd, w) if not (w == who and pd in todo)]
-    if not any(reviewer_status(pd, w) != "skipped" for w, pd in others):
-        die("A round needs at least one reviewer. Stop the run instead (mmr.py stop).")
-    for pd in todo:
-        k = len(attempts(pd, who)) + 1
-        write_json(pd / f"{who}.a{k}.meta.json", {
-            "reviewer": who, "attempt": k, "status": "skipped", "findings": 0, "problems": [a.reason],
-            "skipped_at": now()})
-        print(f"{label(who, pd)}: skipped for round {n}. The report lists it.")
+        return
+    if new in MODELS:
+        print(f"Start it now: `mmr.py codex --reviewer {new}`"
+              + (f" runs its {len(todo)} passes of this round at once." if len(todo) > 1 else "."))
+    for pd in todo if new in AGENT_MODEL else []:
+        part = pd.name if pd != rd else None
+        print(f"Claude Agent {new}{' ' + part if part else ''}: model {AGENT_MODEL[new]}, effort {effort[new]}, "
+              f"prompt {pd / 'prompt.md'}, answer file {pd / (new + '.answer.md')}")
+
+
+def changes_lines(s):
+    return [f"- Round {c['round']}: {c['left']} left" + (f", replaced by {c['joined']}" if c.get("joined") else "")
+            + f". {c['reason']}" for c in s.get("changes", [])]
 
 
 def skipped_lines(run):
@@ -1636,7 +1714,7 @@ def cmd_stop(a):
 def reviewer_stats(run, s):
     findings = read_tsv(run / "findings.tsv")
     stats = {}
-    for who in panel(s):
+    for who in everyone(s):
         st = {"raised": 0, "p01": 0, "p2": 0, "accepted": 0, "rejected": 0, "unique": 0,
               "unique_accepted": 0, "unique_accepted_p01": 0, "clean_rounds": 0, "minutes": []}
         for n in range(1, s["rounds"] + 1):
@@ -1774,6 +1852,8 @@ def cmd_report(a):
     out += ["", "## Disputed (rejected, but raised by 2+ reviewers or at P0)", ""]
     out += [f"- {f['id']} [{f['sev']}] {f['loc']} ({f['reviewers']}): {f['summary']}. Rejected: {f['note']}"
             for f in disputed] or ["None."]
+    if s.get("changes"):
+        out += ["", "## Reviewers that left the review", ""] + changes_lines(s)
     skipped = skipped_lines(run)
     if skipped:
         out += ["", "## Reviewer passes a round went on without", ""] + skipped
@@ -1953,6 +2033,8 @@ def main():
         c = sub.add_parser(name)
         c.add_argument("--reviewer", required=True, choices=list(MODELS))
         c.add_argument("--slice", help=slice_help + "; without it, every slice")
+        c.add_argument("--after-garbled", action="store_true",
+                       help="Rerun a reviewer whose last answer was garbled, once the owner has said to retry")
         if name == "codex":
             c.add_argument("--standard-tier", action="store_true", help="Leave out the priority (fast) service tier")
         c.set_defaults(fn=fn)
@@ -1961,6 +2043,8 @@ def main():
     c.add_argument("--slice", help=slice_help)
     c.add_argument("--seconds", type=float, required=True)
     c.add_argument("--file")
+    c.add_argument("--after-garbled", action="store_true",
+                   help="Record a fresh answer after a garbled one, once the owner has said to retry")
     c.set_defaults(fn=cmd_claude_result)
     c = sub.add_parser("ages", help="Date findings with git blame; writes nothing")
     c.add_argument("--run", help="A run folder to read instead of this repo's current run")
@@ -1977,11 +2061,15 @@ def main():
     c.add_argument("--known-failures",
                    help="Tests in that run that fail for a reason this change didn't cause: which, and why")
     c.set_defaults(fn=cmd_close)
-    c = sub.add_parser("skip", help="Go on without a reviewer's failed pass this round, on the owner's OK")
+    c = sub.add_parser("drop", help="Go on without a reviewer for the rest of the review, on the owner's say")
     c.add_argument("--reviewer", required=True, choices=ALL_REVIEWERS)
-    c.add_argument("--slice", help=slice_help + "; without it, every failed pass of that reviewer")
     c.add_argument("--reason", required=True, help="Why, for the report")
-    c.set_defaults(fn=cmd_skip)
+    c.set_defaults(fn=cmd_drop)
+    c = sub.add_parser("replace", help="Put another model in a reviewer's place, on the owner's say")
+    c.add_argument("--reviewer", required=True, choices=ALL_REVIEWERS)
+    c.add_argument("--with", dest="with_", required=True, help="The new reviewer, like sol:max or opus:xhigh")
+    c.add_argument("--reason", required=True, help="Why, for the report")
+    c.set_defaults(fn=cmd_replace)
     c = sub.add_parser("stop")
     c.add_argument("--reason", required=True)
     c.set_defaults(fn=cmd_stop)
