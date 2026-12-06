@@ -827,6 +827,13 @@ def status_tests(tmp, env, intent):
     root = Path(MMR).resolve().parent.parent
     check(all("and-off" not in (root / f).read_text() and "andoff" not in (root / f).read_text()
               for f in ("SKILL.md", "README.md", "scripts/mmr.py")), "the skill, README and helper name no hand-off")
+    skill = (root / "SKILL.md").read_text()
+    check("mmr monitor" not in skill and "Start no Monitor beside it" in skill and "mmr migrate" not in skill
+          and "mmr reread" not in skill and "started before" not in skill,
+          "the skill starts no monitor and has no steps for older runs")
+    check(all(word in skill for word in ("`limit`", "--allow-merges", "--known-failures", "--note-file",
+                                         "`Last allowed round`", "read your own fix diff")),
+          "the skill covers usage limits, merges, failing tests, notes, last rounds and the fix re-read")
     mmr("stop", "--reason", "Done.")
     check(mmr("archive")[0] == 0, "archive")
 
