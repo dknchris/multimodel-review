@@ -98,6 +98,9 @@ LOCATION_RE = re.compile(r"[\w./()@+~-]+:\d+(?:-\d+)?")
 LOC_PARTS_RE = re.compile(r"([\w./()@+~-]+):(\d+)(?:-(\d+))?")
 CLEAN_RE = re.compile(r"\bno\s+(?:blocking\s+)?(?:issues|findings|problems)\b", re.I)
 NO_BLOCKING_RE = re.compile(r"\bno\s+blocking\s+issues\b", re.I)  # The answer the reviewer rules ask for.
+# Words every English review uses. An answer of 50 or more words with almost none of them isn't a review.
+PLAIN_WORDS = frozenset("the a an is are was in on at to of and or that this it for with not be as by if but "
+                        "when so no can does has have from which will would".split())
 SENSITIVE_RE = re.compile(
     r"^\.env(\.(?!example$|sample$|template$).*)?$|\.(pem|key|p8|p12|pfx|keystore|jks|mobileprovision)$"
     r"|^id_(rsa|ed25519)|^credentials|^secrets?\.|^service-account.*\.json$", re.I)
@@ -438,7 +441,7 @@ def require_clean(top, left_out=()):
 def parse_final(text):
     """Return (ok, findings, problems). Each finding is (sev, loc).
 
-    Only an empty answer is invalid, because a rerun costs far more than an odd format.
+    Only an empty or unreadable answer is invalid, because a rerun costs far more than an odd format.
     An answer with no severity tags is clean when its first or last line is the answer the rules ask for,
     "NO BLOCKING ISSUES.", at any length, or when it is short and opens by saying it found nothing.
     Otherwise it counts as one finding, so the fixer has to read it.
@@ -457,9 +460,24 @@ def parse_final(text):
     lines = [ln for ln in body.splitlines() if ln.strip()]
     if NO_BLOCKING_RE.search(lines[0]) or NO_BLOCKING_RE.search(lines[-1]):
         return True, [], []
+    if unreadable(body):
+        return False, [], ["Unreadable answer: It has no sentences a fixer could read, so the model glitched."]
     if len(body) <= 300 and CLEAN_RE.search(lines[0]):
         return True, [], []
     return True, [("P?", "")], []
+
+
+def unreadable(body):
+    """Whether an answer is noise, not a review in an odd format: 50 or more words, and either under 1% plain
+    English words or one word making up most of it. A model can glitch into this with no error. On Dec 6, 2026
+    one Codex pass returned 3,400 characters of random words in 25 seconds and was taken as a finding. The bar
+    is low on purpose: An answer that is mostly code names still reads as a review."""
+    words = [w.lower() for w in re.findall(r"[A-Za-z_]{2,}", body)]
+    if len(words) < 50:
+        return False
+    plain = sum(w in PLAIN_WORDS for w in words) / len(words)
+    top = max(words.count(w) for w in set(words)) / len(words)
+    return plain < 0.01 or (top > 0.5 and plain < 0.05)
 
 
 def attempts(rd, who):

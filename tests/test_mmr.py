@@ -40,6 +40,7 @@ if mode == "slow":
     time.sleep(4)
     mode = "clean"
 answer = {"clean": "NO BLOCKING ISSUES.",
+          "noise": "posite alip Sousa PROPERTY syd Poz scheme HOTEL " * 12 + "_attach " * 300,
           "finding": "[P1] a.txt:1 | Input x -> wrong y | Fix the thing.",
           "late-crash": "[P1] a.txt:1 | x -> y | Fix.",
           "bad": ""}[mode]
@@ -128,6 +129,13 @@ def parser_tests():
     for free in ("The retry loop drops the last item.", long_text):
         check(mmr.parse_final(free) == (True, [("P?", "")], []), "free-form answer goes to the fixer to read")
     check(not mmr.parse_final("  \n")[0], "only an empty answer is invalid")
+    noise = "posite alip Sousa PROPERTY syd Poz scheme HOTEL " * 12 + "_attach " * 300
+    check(mmr.parse_final(noise)[0] is False and "Unreadable answer" in mmr.parse_final(noise)[2][0],
+          "an answer of random words is invalid, like an empty one")
+    code_heavy = ("The retry loop in `SyncEngine.kt` drops the last item when `batch.size == limit`.\n"
+                  + "`uploadBatch(items, offset, limit)` `retryWithBackoff(attempt)` `flushPending()`\n" * 30)
+    check(mmr.parse_final(code_heavy) == (True, [("P?", "")], []),
+          "a free-form answer full of code names still goes to the fixer")
     long_clean = "NO BLOCKING ISSUES.\n\n" + "- Checked the retry loop against its callers, and it holds.\n" * 12
     check(len(long_clean) > 300 and mmr.parse_final(long_clean) == (True, [], []),
           "a long answer that opens with NO BLOCKING ISSUES is clean")
@@ -1528,6 +1536,18 @@ def main():
     code, out = mmr("codex", "--reviewer", "terra")
     check(code == 4 and "hit the Codex usage limit 3 times" in out and "Tell the owner when the limit resets" in out,
           "a pass isn't rerun after three usage limits")
+
+    # A model that glitches into noise gets its one rerun, like a crash.
+    mmr("stop", "--reason", "Next scenario.")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "noise run")
+    check(mmr("next", "--phase", "code")[0] == 0, "noise run round")
+    modes.write_text("noise clean")
+    code, out = mmr("codex", "--reviewer", "terra")
+    check(code == 1 and "terra attempt 1: malformed" in out and "Unreadable answer" in out,
+          "an answer of random words isn't taken as a finding")
+    check("terra: malformed" in mmr("barrier")[1], "the barrier blocks on it")
+    code, out = mmr("codex", "--reviewer", "terra")
+    check(code == 0 and "attempt 2: ok" in out, "and the reviewer gets its one rerun")
 
     # An answer in any clear form is taken, and the prompt asks for none.
     mmr("stop", "--reason", "Next scenario.")
