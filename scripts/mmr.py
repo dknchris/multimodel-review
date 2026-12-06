@@ -168,14 +168,18 @@ def docs_extra_fits(s, n):
             and max_rounds(s) - n >= 1 + phase_cap(s, "final") - s["phase_rounds"]["final"])
 
 
-def result(s):
+def result(run, s):
     """The run's outcome in one line, read from its phases, so no report says Converged with a phase left."""
     if s["stopped"]:
         return s["stopped"]
     left = [f"{k.capitalize()} {v}" for k, v in s["phases"].items() if v not in ("converged", "ended")]
     if left:
         return "Not finished: " + ", ".join(left)
-    return "Converged" + ("; Docs ended with findings left" if s["phases"]["docs"] == "ended" else "")
+    docs = [f for f in read_tsv(run / "findings.tsv") if f["phase"] == "docs"]
+    still = sum(f["status"] == "open" for f in docs)
+    unchecked = sum(f.get("tag") == "unchecked" for f in docs)
+    return "Converged" + "".join([f"; {still} docs finding(s) left open" if still else "",
+                                  f"; {unchecked} docs fix(es) no round re-checked" if unchecked else ""])
 
 
 def is_ancestor(top, old, new):
@@ -183,9 +187,15 @@ def is_ancestor(top, old, new):
                           timeout=60, stdin=subprocess.DEVNULL).returncode == 0
 
 
+def anchor(s):
+    """The commit the branch must still hold: where the review started, or where the owner last allowed a
+    rewrite, such as a squash before a device test."""
+    return s.get("rewrite_ok") or s["start_head"]
+
+
 def merges_since_start(top, s, head="HEAD"):
     """Merge commits made on the branch since the review started. They bring other work into the range."""
-    return git(top, "rev-list", "--merges", f"{s['start_head']}..{head}", check=False).split()
+    return git(top, "rev-list", "--merges", f"{anchor(s)}..{head}", check=False).split()
 
 
 def caps(s):
@@ -921,8 +931,8 @@ def cmd_next(a):
     if phase == "evidence":
         if phases["code"] != "converged":
             die("Evidence rounds run only after Code converges.")
-        if not a.note:
-            die("Pass --note with what the run showed and what changed.")
+        if not (a.note or a.note_file):
+            die("Pass --note or --note-file with what the run showed and what changed.")
     note = a.note
     if a.note_file:
         note = "\n\n".join(filter(None, [note, Path(a.note_file).read_text().strip()]))
@@ -934,10 +944,13 @@ def cmd_next(a):
     head = git(top, "rev-parse", "HEAD")
     # The range must still be this review's own commits. A rebase drops the reviewed commits, and a merge
     # brings other work in, so neither goes to the reviewers unseen.
-    if not is_ancestor(top, s["start_head"], head):
-        die("The branch no longer holds the commit this review started from, so it was rebased or reset. "
-            "Reviewers would read a different range. Ask the owner, then stop this run (mmr.py stop) and "
-            "start a new one (mmr.py init --new).", 6)
+    if not is_ancestor(top, anchor(s), head):
+        if not a.allow_rewrite:
+            die("The branch no longer holds the commit this review started from, so it was rebased, reset or "
+                "squashed. Ask the owner: If they rewrote it on purpose and its content is what was reviewed, "
+                "such as a squash, pass --allow-rewrite, and this round reviews the diff from the last reviewed "
+                "commit. Otherwise stop this run (mmr.py stop) and start a new one (mmr.py init --new).", 6)
+        s["rewrite_ok"] = head
     merges = merges_since_start(top, s, head)
     fresh = [m for m in merges if m not in s.get("merges_ok", [])]
     if fresh and not a.allow_merges:
@@ -1672,7 +1685,7 @@ def cmd_report(a):
            f"Rounds: {s['rounds']} total; Code {s['phase_rounds']['code']}, "
            f"Docs {s['phase_rounds']['docs']}, Final {s['phase_rounds']['final']}, "
            f"Evidence {s['phase_rounds']['evidence']}",
-           f"Result: {result(s)}",
+           f"Result: {result(run, s)}",
            *sweep_lines(run, s), *late_lines(run),
            settings_line(s),
            f"Branch: {s['branch']}" + (" (created for this run)" if s.get("created_branch") else ""),
@@ -1710,7 +1723,11 @@ def cmd_report(a):
     if (run / "cleanup.md").exists():
         out += ["", "## Cleanup", "", (run / "cleanup.md").read_text().strip()]
     merges = merges_since_start(s["repo"], s)
-    if merges:
+    if s.get("rewrite_ok"):
+        out += ["", "## Squash", "",
+                "Not offered: The branch was rewritten during the review, so the commit it started from is gone. "
+                "Ask the owner how to squash."]
+    elif merges:
         out += ["", "## Squash", "",
                 f"Not offered: {len(merges)} merge commit(s) came in since {s['start_head'][:12]}, and a soft reset "
                 "there would fold them into one commit. Ask the owner how to squash."]
@@ -1861,6 +1878,8 @@ def main():
     c.add_argument("--note-file", help="The same, from a file")
     c.add_argument("--allow-merges", action="store_true",
                    help="Review merge commits made since the review started as part of this run")
+    c.add_argument("--allow-rewrite", action="store_true",
+                   help="Go on after the owner rewrote the branch on purpose, such as a squash")
     c.set_defaults(fn=cmd_next)
     slice_help = "In a split round: the part (s1, s2, ..., cross or whole)"
     for name, fn in (("codex", cmd_codex), ("monitor", cmd_monitor)):

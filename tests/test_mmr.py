@@ -921,6 +921,11 @@ def wake_and_docs_tests(tmp, env, intent):
     report = mmr("report")[1]
     check("## Fixed in the last Docs round, with no round left to re-check" in report and "One more" in report
           and "Result: Not finished: Final pending" in report, "the report lists it, and says Final is left")
+    done = json.loads((run / "run.json").read_text())
+    done["phases"]["final"] = "converged"
+    (run / "run.json").write_text(json.dumps(done))
+    check("Result: Converged; 1 docs fix(es) no round re-checked" in mmr("report")[1],
+          "the result names a docs fix no round re-checked")
     check(mmr("next", "--phase", "docs")[0] == 1, "no Docs round after that")
 
     # With no room for Final after it, there is no extra round, and the fix is unchecked at once.
@@ -1061,7 +1066,39 @@ def review_fix_tests(tmp, env, intent):
           "rebase run")
     g("commit", "-q", "--amend", "-m", "Rewritten")
     code, out = mmr("next", "--phase", "code")
-    check(code == 6 and "rebased or reset" in out, "rewritten history stops the next round")
+    check(code == 6 and "rebased, reset or squashed" in out and "--allow-rewrite" in out,
+          "rewritten history stops the next round")
+
+    # The owner squashes the review into the feature commit, then a device finding needs an evidence round.
+    mmr("stop", "--reason", "Next scenario.")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0,
+          "squash run")
+    check(mmr("next", "--phase", "code")[0] == 0, "squash run round 1")
+    answers(1, "finding")
+    fix(1, "P1", "eight")
+    check(mmr("close", "--tests", "make test")[0] == 0, "squash run round 1 closes")
+    check(mmr("next", "--phase", "code")[0] == 0, "squash run sweep 2")
+    answers(2, "clean")
+    check("Code converged" in mmr("close")[1], "squash run converges")
+    reviewed = g("rev-parse", "HEAD")
+    g("reset", "-q", "--soft", "main")
+    g("commit", "-qm", "The feature, squashed")
+    (repo / "a.txt").write_text("nine\n")
+    g("commit", "-qam", "Device fix")
+    note = tmp / "device-note.md"
+    note.write_text("The device showed nine.\n")
+    code, out = mmr("next", "--phase", "evidence", "--note-file", str(note))
+    check(code == 6 and "squashed" in out, "a squash stops the next round until the owner allows it")
+    code, out = mmr("next", "--phase", "evidence", "--note-file", str(note), "--allow-rewrite")
+    rd = latest_run(repo, env) / "rounds" / "03"
+    check(code == 0 and f"delta range {reviewed[:12]}" in out and "The device showed nine." in (rd / "prompt.md").read_text(),
+          "after an allowed squash, an evidence round takes its note from a file and reviews from the last reviewed commit")
+    delta = (rd / "diff.patch").read_text()
+    check("+nine" in delta and "-eight" in delta and "-one" not in delta, "that delta holds only the device fix")
+    answers(3, "clean")
+    check("Evidence round closed" in mmr("close")[1], "the evidence round closes")
+    check("Not offered: The branch was rewritten during the review" in mmr("report")[1],
+          "the report offers no squash after a rewrite")
 
 
 def legacy_findings_tests(tmp, env, intent):
