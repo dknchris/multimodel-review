@@ -839,6 +839,7 @@ def status_tests(tmp, env, intent):
     check("mmr monitor" not in skill and "Start no Monitor beside it" in skill and "mmr migrate" not in skill
           and "mmr reread" not in skill and "started before" not in skill,
           "the skill starts no monitor and has no steps for older runs")
+    check("mmr skip --reviewer" in skill, "the skill lets the owner go on without a failing reviewer")
     check(all(word in skill for word in ("`limit`", "--allow-merges", "--known-failures", "--note-file",
                                          "`Last allowed round`", "read your own fix diff")),
           "the skill covers usage limits, merges, failing tests, notes, last rounds and the fix re-read")
@@ -1548,6 +1549,39 @@ def main():
     check("terra: malformed" in mmr("barrier")[1], "the barrier blocks on it")
     code, out = mmr("codex", "--reviewer", "terra")
     check(code == 0 and "attempt 2: ok" in out, "and the reviewer gets its one rerun")
+    code, out = mmr("skip", "--reviewer", "terra", "--reason", "No reason")
+    check(code == 1 and "no failed or missing pass to skip" in out, "a reviewer with an answer can't be skipped")
+
+    # A reviewer that fails twice no longer ends the run: The owner can go on without it for the round.
+    mmr("stop", "--reason", "Next scenario.")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "skip run")
+    check(mmr("next", "--phase", "code")[0] == 0, "skip run round")
+    modes.write_text("noise noise")
+    mmr("codex", "--reviewer", "terra")
+    check("attempt 2: malformed" in mmr("codex", "--reviewer", "terra")[1], "the rerun is noise too")
+    check(mmr("codex", "--reviewer", "terra")[0] == 4, "no third attempt")
+    code, out = mmr("skip", "--reviewer", "opus", "--reason", "Opus too")
+    check(code == 0 and "opus: skipped for round 1" in out, "a reviewer that hasn't answered can be skipped")
+    code, out = mmr("skip", "--reviewer", "terra", "--reason", "Garbled twice")
+    check(code == 1 and "A round needs at least one reviewer" in out, "the last reviewer can't be skipped")
+    mmr("stop", "--reason", "Next scenario.")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")[0] == 0, "skip run 2")
+    check(mmr("next", "--phase", "code")[0] == 0, "skip run 2 round")
+    modes.write_text("noise noise")
+    mmr("codex", "--reviewer", "terra")
+    mmr("codex", "--reviewer", "terra")
+    (rd(1) / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
+    check(mmr("claude-result", "--seconds", "60")[0] == 0 and mmr("barrier")[0] == 1, "the barrier still blocks")
+    code, out = mmr("skip", "--reviewer", "terra", "--reason", "Garbled twice")
+    check(code == 0 and "terra: skipped for round 1. The report lists it." in out, "the owner goes on without terra")
+    check(mmr("codex", "--reviewer", "terra")[0] == 1, "a skipped reviewer isn't run again this round")
+    code, out = mmr("barrier")
+    check(code == 0 and "terra: skipped" in out and "Barrier passed" in out, "the barrier passes on the other answer")
+    check("Code converged" in mmr("close")[1], "the round closes on opus's answer alone")
+    report = mmr("report")[1]
+    check("## Reviewer passes a round went on without" in report and "- Round 1: terra. Garbled twice" in report,
+          "the report lists the skipped pass")
+    check(mmr("summary", "--offline")[0] == 0, "the summary still draws with a skipped pass")
 
     # An answer in any clear form is taken, and the prompt asks for none.
     mmr("stop", "--reason", "Next scenario.")

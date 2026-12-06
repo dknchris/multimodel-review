@@ -498,10 +498,17 @@ def reviewer_status(rd, who):
     return "not started"
 
 
+def answered(status):
+    """A pass the round can close on: It has an answer, or the owner chose to go on without it."""
+    return status in ("ok", "skipped")
+
+
 def next_attempt_allowed(rd, who):
     done = attempts(rd, who)
     if done and done[-1]["status"] == "ok":
         die(f"{who} already has a valid result for this round.")
+    if done and done[-1]["status"] == "skipped":
+        die(f"{who} was skipped for this round on the owner's OK.")
     if done and done[-1]["status"] in ("timeout", "stalled"):
         die(f"{who} hung ({done[-1]['status']}). Do not rerun with the same wait: stop and report.", 4)
     counted = [m for m in done if m["status"] != "limit"]
@@ -1317,7 +1324,7 @@ def cmd_barrier(a):
     statuses = {label(who, pd): reviewer_status(pd, who) for who in panel(s) for pd in pass_dirs(rd, who)}
     for who, status in statuses.items():
         print(f"{who}: {status}")
-    if all(status == "ok" for status in statuses.values()):
+    if all(answered(status) for status in statuses.values()):
         if part_names(rd):
             write_answers(rd, panel(s))
             print(f"Answers: {rd / 'answers.md'} has every slice's answers, with findings at nearby lines "
@@ -1335,7 +1342,7 @@ def write_answers(rd, reviewers):
     for pd in part_dirs(rd):
         body += [f"## {pd.name}", ""]
         for who in reviewers:
-            if pd not in pass_dirs(rd, who):
+            if pd not in pass_dirs(rd, who) or reviewer_status(pd, who) == "skipped":
                 continue
             text = (pd / f"{who}.final.md").read_text().strip()
             body += [f"### {who}", "", text, ""]
@@ -1420,11 +1427,12 @@ def cmd_close(a):
     top = Path(s["repo"])
     rd = round_dir(run, n)
     for who in panel(s):
-        if any(reviewer_status(pd, who) != "ok" for pd in pass_dirs(rd, who)):
+        if any(not answered(reviewer_status(pd, who)) for pd in pass_dirs(rd, who)):
             die("Barrier not passed. Run `mmr.py barrier`.")
     meta = read_json(rd / "round.json")
     phase = meta["phase"]
-    raised = {who: sum(len(parse_final((pd / f"{who}.final.md").read_text())[1]) for pd in pass_dirs(rd, who))
+    raised = {who: sum(len(parse_final((pd / f"{who}.final.md").read_text())[1])
+                       for pd in pass_dirs(rd, who) if reviewer_status(pd, who) == "ok")
               for who in panel(s) if pass_dirs(rd, who)}
     rows = merge_duplicates(read_triage(rd, raised))
     for row in rows:
@@ -1579,6 +1587,44 @@ def cmd_status(a):
     print(f"Next: {next_step(run, s)}")
 
 
+def cmd_skip(a):
+    """Go on without one reviewer's failed pass this round, on the owner's OK. A reviewer that keeps failing,
+    or a usage limit the owner won't wait out, then costs one reviewer's read and not the whole run."""
+    run, s = load(a.repo)
+    n = s["open_round"] or die("No open round.")
+    who = a.reviewer
+    if who not in panel(s):
+        die(f"{who} isn't a reviewer on this run.")
+    rd = round_dir(run, n)
+    mine = [part_dir(rd, a.slice)] if a.slice else pass_dirs(rd, who)
+    todo = [pd for pd in mine if not answered(reviewer_status(pd, who))]
+    if any(reviewer_status(pd, who) == "running" for pd in todo):
+        die(f"{who} is still running. Wait for it to end first.")
+    if not todo:
+        die(f"{who} has no failed or missing pass to skip in this round.")
+    others = [(w, pd) for w in panel(s) for pd in pass_dirs(rd, w) if not (w == who and pd in todo)]
+    if not any(reviewer_status(pd, w) != "skipped" for w, pd in others):
+        die("A round needs at least one reviewer. Stop the run instead (mmr.py stop).")
+    for pd in todo:
+        k = len(attempts(pd, who)) + 1
+        write_json(pd / f"{who}.a{k}.meta.json", {
+            "reviewer": who, "attempt": k, "status": "skipped", "findings": 0, "problems": [a.reason],
+            "skipped_at": now()})
+        print(f"{label(who, pd)}: skipped for round {n}. The report lists it.")
+
+
+def skipped_lines(run):
+    """Every pass a round went on without, for the report."""
+    out = []
+    for meta in sorted(run.glob("rounds/*/**/*.meta.json")):
+        m = read_json(meta)
+        if m.get("status") == "skipped":
+            part = meta.parent.name if meta.parent.parent.name != "rounds" else ""
+            out.append(f"- Round {int(meta.relative_to(run / 'rounds').parts[0])}: {m['reviewer']}"
+                       + (f" {part}" if part else "") + f". {m['problems'][0]}")
+    return out
+
+
 def cmd_stop(a):
     run, s = load(a.repo)
     s["stopped"] = a.reason
@@ -1728,6 +1774,9 @@ def cmd_report(a):
     out += ["", "## Disputed (rejected, but raised by 2+ reviewers or at P0)", ""]
     out += [f"- {f['id']} [{f['sev']}] {f['loc']} ({f['reviewers']}): {f['summary']}. Rejected: {f['note']}"
             for f in disputed] or ["None."]
+    skipped = skipped_lines(run)
+    if skipped:
+        out += ["", "## Reviewer passes a round went on without", ""] + skipped
     unchecked = [f for f in findings if f.get("tag") == "unchecked"]
     if unchecked:
         out += ["", "## Fixed in the last Docs round, with no round left to re-check", ""]
@@ -1928,6 +1977,11 @@ def main():
     c.add_argument("--known-failures",
                    help="Tests in that run that fail for a reason this change didn't cause: which, and why")
     c.set_defaults(fn=cmd_close)
+    c = sub.add_parser("skip", help="Go on without a reviewer's failed pass this round, on the owner's OK")
+    c.add_argument("--reviewer", required=True, choices=ALL_REVIEWERS)
+    c.add_argument("--slice", help=slice_help + "; without it, every failed pass of that reviewer")
+    c.add_argument("--reason", required=True, help="Why, for the report")
+    c.set_defaults(fn=cmd_skip)
     c = sub.add_parser("stop")
     c.add_argument("--reason", required=True)
     c.set_defaults(fn=cmd_stop)
