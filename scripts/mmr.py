@@ -52,7 +52,10 @@ LIMIT_RE = re.compile(r"usage limit|rate limit|quota", re.I)
 # A garbled answer is the model failing, not the reviewer's work. A pass gets this many tries in a row, the
 # first and two automatic retries on the same tier, before the round stops for the owner.
 GARBLED_TRIES = 3
-CAPS = {"code": 20, "docs": 2, "final": 2}
+# A fix chain: This many Code delta rounds in a row each accepted a P0/P1 in the review's own fixes. The next
+# round checks the whole piece, and another such bug there gets one rewrite instead of another patch.
+CHAIN_ROUNDS = 3
+CAPS ={"code": 20, "docs": 2, "final": 2}
 SPARE = 2  # Rounds on top of the phase caps, for evidence rounds after a device test.
 HARD_STOP = 26  # Default limit: 20 Code + 2 Docs + 2 Final + 2 spare.
 CODE_RANGE = (20, 50)  # A run's Code cap, set with code:<n>.
@@ -901,6 +904,57 @@ def missed(run, n, s=None):
             and f["sev"] in ("P0", "P1") and f.get("age") in ages]
 
 
+def fix_hits(findings, r):
+    """Accepted P0/P1 of a closed Code delta round on code written since the last full sweep."""
+    if r["phase"] != "code" or r["scope"] != "delta":
+        return []
+    return [f for f in findings if f["round"] == r["round"] and f["status"] == "accepted"
+            and f["sev"] in ("P0", "P1") and f.get("age") == "newer"]
+
+
+def fix_chain(run):
+    """The Code delta rounds in a row, up to the last closed round, that each accepted a P0/P1 on code written
+    since the last full sweep: mostly the review's own fixes. Returns (round, accepted rows) pairs, oldest first."""
+    findings = read_tsv(run / "findings.tsv")
+    chain = []
+    for r in reversed(read_tsv(run / "rounds.tsv")):
+        hits = fix_hits(findings, r)
+        if not hits:
+            break
+        chain.insert(0, (int(r["round"]), hits))
+    return chain
+
+
+def chain_files(chain):
+    return sorted({f["loc"].rsplit(":", 1)[0] for _, rows in chain for f in rows})
+
+
+def chain_span(rounds):
+    return f"Rounds {rounds[0]}-{rounds[-1]}" if len(rounds) > 1 else f"Round {rounds[0]}"
+
+
+def chain_lines(run):
+    """One line per fix chain that reached CHAIN_ROUNDS: where it was, and what its check round found."""
+    findings, rows, out = read_tsv(run / "findings.tsv"), read_tsv(run / "rounds.tsv"), []
+    for i, r in enumerate(rows):
+        meta = round_dir(run, int(r["round"])) / "round.json"
+        rounds = read_json(meta).get("chain") if meta.exists() else None
+        if not rounds or len(rounds) != CHAIN_ROUNDS:
+            continue  # Only the round that first checked the chain gets a line.
+        files = sorted({f["loc"].rsplit(":", 1)[0] for x in rows if int(x["round"]) in rounds
+                        for f in fix_hits(findings, x)})
+        hits = fix_hits(findings, r)
+        end = i
+        while end + 1 < len(rows) and fix_hits(findings, rows[end + 1]):
+            end += 1
+        out.append(f"- {chain_span(rounds)} each accepted a P0/P1 in this review's own fixes, in {', '.join(files)}. "
+                   f"Round {r['round']} had the reviewers check that whole piece, and " + (
+                       f"accepted {len(hits)} more such P0/P1."
+                       + (f" The chain went on to round {rows[end]['round']}." if end > i else "")
+                       if hits else "accepted no more."))
+    return out
+
+
 def resting(s, sweep):
     """Claude reviewers that sit out this full Code sweep: From codex_sweeps_from on, when the panel has Codex."""
     start, codex = s.get("codex_sweeps_from"), [w for w in panel(s) if w in MODELS]
@@ -1043,6 +1097,16 @@ def cmd_next(a):
     ledger = [f"- {f['id']} {f['loc']}: {f['note']}" for f in findings if f["status"] == "rejected"]
     sev_label = "/".join(sorted(ALLOWED[phase]))
     cap = f" of {phase_cap(s, phase)}" if phase in caps(s) else ""
+    chain = fix_chain(run) if phase == "code" and scope == "delta" else []
+    chain = chain if len(chain) >= CHAIN_ROUNDS else []
+    chain_rounds = [r for r, _ in chain]
+    chain_text = (f"{chain_span(chain_rounds)} each found a P0/P1 in a fix made the round before, so patching this "
+                  "code isn't converging. Besides the delta, read the whole of the functions these findings point "
+                  "to, and check them against every case below. Report any case the code still gets wrong, and any "
+                  "other P0/P1 in those functions, at its real severity, even outside the delta: For those functions, "
+                  "this replaces the P0-only limit outside the delta under This round.\n\n"
+                  + "\n".join(f"- {f['id']} {f['loc']}: {f['summary']}" for _, rows in chain for f in rows)
+                  ) if chain else ""
 
     def prompt(diff_file, this_round, extra=()):
         parts = [
@@ -1056,6 +1120,8 @@ def cmd_next(a):
             "## Intent", "", (run / "intent.md").read_text().strip(), "",
             "## This round", "", this_round, "",
         ]
+        if chain_text:
+            parts += ["## Fix chain", "", chain_text, ""]
         if note:
             parts += ["## New evidence" if phase == "evidence" else "## Test and device results from the fixer",
                       "", note, ""]
@@ -1145,6 +1211,8 @@ def cmd_next(a):
         meta["assign"] = {w: [] for w in rest}
     if sweep:
         meta["sweep"] = sweep
+    if chain:
+        meta["chain"] = chain_rounds
     write_json(rd / "round.json", meta)
     s["rounds"] = n
     s["phase_rounds"][phase] = pr
@@ -1154,6 +1222,13 @@ def cmd_next(a):
     save(run, s)
     print(f"Round {n}: {phase} phase round {pr}, {scope} range {start[:12]}..{head[:12]}"
           + (f". {why}." if why else ""))
+    if chain:
+        print(f"Fix chain: {chain_span(chain_rounds)} each accepted a P0/P1 in this review's own fixes, in "
+              f"{', '.join(chain_files(chain))}. The reviewers check that whole piece this round. " + (
+                  f"If you rewrote that piece in round {chain_rounds[CHAIN_ROUNDS - 1] + 1}, fix what's left the "
+                  "usual way. If not, the rewrite rule still applies (Fixer rules)." if len(chain) > CHAIN_ROUNDS else
+                  "If this round accepts another P0/P1 there, rewrite that piece once instead of patching it "
+                  "(Fixer rules)."))
     if n >= max_rounds(s) or (phase in caps(s) and pr >= phase_cap(s, phase)
                               and not (phase == "docs" and docs_extra_fits(s, n))):
         print("Last allowed round: " + (
@@ -1899,6 +1974,9 @@ def cmd_report(a):
     out += ["", "## Disputed (rejected, but raised by 2+ reviewers or at P0)", ""]
     out += [f"- {f['id']} [{f['sev']}] {f['loc']} ({f['reviewers']}): {f['summary']}. Rejected: {f['note']}"
             for f in disputed] or ["None."]
+    chains = chain_lines(run)
+    if chains:
+        out += ["", "## Fix chains", ""] + chains
     if s.get("changes"):
         out += ["", "## Reviewers that left the review", ""] + changes_lines(s)
     skipped = skipped_lines(run)

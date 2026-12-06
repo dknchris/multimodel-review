@@ -1124,6 +1124,90 @@ def review_fix_tests(tmp, env, intent):
           "the report offers no squash after a rewrite")
 
 
+def fix_chain_tests(tmp, env, intent):
+    """Three Code delta rounds in a row that each accept a P0/P1 in the review's own fixes are a fix chain: The
+    next round checks the whole piece, and the report lists the chain."""
+    repo = tmp / "fix-chain"
+    repo.mkdir()
+    modes = Path(env["FAKE_MODE_FILE"])
+
+    def g(*args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.t", *args], cwd=repo,
+                              capture_output=True, text=True).stdout.strip()
+
+    def mmr(*args):
+        r = subprocess.run([sys.executable, MMR, "--repo", str(repo), *args], capture_output=True,
+                           text=True, env={**env, **GIT_ID}, timeout=90)
+        return r.returncode, r.stdout + r.stderr
+
+    def round_with_fix(n):
+        """Terra raises a bug in the last fix; it is accepted and fixed."""
+        modes.write_text("finding")
+        mmr("codex", "--reviewer", "terra")
+        (run / "rounds" / f"{n:02d}" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
+        mmr("claude-result", "--seconds", "1")
+        (run / "rounds" / f"{n:02d}" / "triage.tsv").write_text(
+            HEADER + f"terra\tP1\tsrc/move.txt:1\taccepted\tBug {n}\tmove.txt: Fix {n}\n")
+        (repo / "src" / "move.txt").write_text(f"fix {n}\n")
+        g("commit", "-qam", f"WIP round {n}")
+        return mmr("close", "--tests", "make test")
+
+    (repo / "src").mkdir()
+    (repo / "src" / "move.txt").write_text("one\n")
+    g("init", "-q", "-b", "main")
+    g("add", "-A")
+    g("commit", "-qm", "one")
+    g("checkout", "-qb", "feature")
+    (repo / "src" / "move.txt").write_text("two\n")
+    g("commit", "-qam", "two")
+    check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0,
+          "chain run starts")
+    run = latest_run(repo, env)
+    outs = {}
+    for n in range(1, 6):  # Sweeps 1 and 2, then delta rounds 3, 4 and 5, each with a P1 in the last fix.
+        outs[n] = mmr("next", "--phase", "code")[1]
+        check(round_with_fix(n)[0] == 0, f"chain round {n} closes")
+    check(all("Fix chain" not in outs[n] for n in range(1, 6)), "two fix rounds in a row are no chain yet")
+    check(all(r["age"] == "newer" for r in mmr_tsv(run / "findings.tsv")[2:]), "the delta bugs are in new code")
+
+    code, out = mmr("next", "--phase", "code")
+    prompt = (run / "rounds" / "06" / "prompt.md").read_text()
+    check(code == 0 and "Fix chain: Rounds 3-5 each accepted a P0/P1 in this review's own fixes, in src/move.txt"
+          in out and "rewrite that piece once instead of patching it" in out, "the 4th fix round names the chain")
+    check("## Fix chain" in prompt and "- R3-1 src/move.txt:1: Bug 3" in prompt and "- R5-1 src/move.txt:1: Bug 5"
+          in prompt and "this replaces the P0-only limit outside the delta" in prompt,
+          "the reviewers get every case of the chain, and the wider check overrides the delta limit")
+    check(json.loads((run / "rounds" / "06" / "round.json").read_text())["chain"] == [3, 4, 5],
+          "the round records the chain")
+    check(round_with_fix(6)[0] == 0, "the chain's check round finds another bug")
+    code, out = mmr("next", "--phase", "code")
+    check(code == 0 and "Fix chain: Rounds 3-6" in out and "If you rewrote that piece in round 6, fix what's left "
+          "the usual way. If not, the rewrite rule still applies" in out, "a longer chain asks for no second rewrite")
+    check(round_with_fix(7)[0] == 0, "the rewrite has a bug too")
+    check(mmr("next", "--phase", "code")[0] == 0, "round 8 opens")
+    modes.write_text("clean")
+    mmr("codex", "--reviewer", "terra")
+    (run / "rounds" / "08" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
+    mmr("claude-result", "--seconds", "1")
+    check("Code converged" in mmr("close")[1], "chain run converges")
+    report = mmr("report")[1]
+    check("## Fix chains\n\n- Rounds 3-5 each accepted a P0/P1 in this review's own fixes, in src/move.txt. "
+          "Round 6 had the reviewers check that whole piece, and accepted 1 more such P0/P1. The chain went on "
+          "to round 7.\n" in report,
+          "the report lists the chain once, and how far it went")
+
+    # Only accepted P0/P1 of Code delta rounds on new code count.
+    mod = load_module()
+    row = {"round": "4", "phase": "code", "scope": "delta"}
+    found = {"round": "4", "status": "accepted", "sev": "P0", "age": "newer"}
+    check(mod.fix_hits([found], row) == [found], "an accepted P0 in new code counts")
+    check(not any(mod.fix_hits([{**found, **change}], row) for change in (
+        {"status": "rejected"}, {"sev": "P2"}, {"age": "seen-in-full"}, {"age": "before-branch"})),
+        "rejected, P2 and older code don't count")
+    check(not mod.fix_hits([found], {**row, "scope": "full"}) and not mod.fix_hits([found], {**row, "phase": "final"}),
+          "sweeps and other phases don't count")
+
+
 def legacy_findings_tests(tmp, env, intent):
     """A findings.tsv saved before the age column gains it at the next close; old rows read as undated."""
     repo = tmp / "legacy"
@@ -1313,6 +1397,7 @@ def main():
     status_tests(tmp, env, intent)
     wake_and_docs_tests(tmp, env, intent)
     review_fix_tests(tmp, env, intent)
+    fix_chain_tests(tmp, env, intent)
     legacy_findings_tests(tmp, env, intent)
 
     sh("git", "init", "-q", "-b", "main")

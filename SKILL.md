@@ -109,6 +109,7 @@ WIP commits: Message `WIP multimodel-review round <N>`, written to a file and pa
 - Merge and dedupe, keeping every reviewer who raised a finding, so the stats stay honest. Verify each finding against the code; reject unverifiable ones with a one-line reason.
 - Judge findings on the code alone, whoever raised it. You are a Claude model too, so hold Claude reviewers' findings to the same bar. Rejecting a finding raised by 2+ reviewers, or any P0, needs a specific code citation; the report lists these as disputed for the owner.
 - Smallest fix. No refactors, no new features. Add a regression test only for real P0/P1 bugs.
+- Fix chain: When `next` prints `Fix chain`, the last 3 Code fix rounds each accepted a P0/P1 in this review's own fixes, so patching isn't converging. If this round accepts another P0/P1 in that piece, rewrite the piece once instead of patching it again: One design that handles every case the prompt lists under `Fix chain`, with a test for each. The smallest-fix rule is lifted for that piece only. On the last allowed round, mark it `open` as usual.
 - Write less prose: Prefer deleting or narrowing a wrong sentence over adding one. New comments are at most one line. Add no new doc sections during review.
 - If a hook refuses a path, stop and report it to the owner. Never work around it, with a shell copy or any other way.
 - Keep shell commands dcg-safe: Write files with the Write tool, and put no variables, globs or redirects to variable paths in commands.
@@ -118,7 +119,7 @@ WIP commits: Message `WIP multimodel-review round <N>`, written to a file and pa
 Run this on convergence and on any stop.
 
 1. Run `mmr archive` to archive every Codex chat, reruns included.
-2. Run `mmr report`. It prints the result, rounds per phase, the full sweeps and whether one came back clean, the late count, the reviewer table, open items, listed late P1s, disputed findings, docs fixes no round re-checked, test commands with any failures you named, and the squash command, and saves `report.md`.
+2. Run `mmr report`. It prints the result, rounds per phase, the full sweeps and whether one came back clean, the late count, the reviewer table, open items, listed late P1s, disputed findings, fix chains, docs fixes no round re-checked, test commands with any failures you named, and the squash command, and saves `report.md`.
 3. Report to the owner, short and answer first: The result line, rounds per phase, whether a full sweep came back clean, open items, unchecked docs fixes, late count, exact validation commands and results.
 4. Show the reviewer summary, inline. Every review ends with it, and it is always the helper's visual, so don't draw your own:
    - With `show_widget`: Call `read_me` once with modules `["interactive"]` if this session hasn't yet. Then run `mmr summary` and pass everything after its `Widget code:` line, unchanged, as `widget_code`, with title `multimodel_review_summary`. If the owner's message says the summary didn't load, run `mmr summary --offline` and show that instead.
