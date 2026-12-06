@@ -21,12 +21,16 @@ from pathlib import Path
 SKILL_DIR = Path(__file__).resolve().parent.parent
 RULES_FILE = SKILL_DIR / "assets" / "reviewer-rules.md"
 PICKER_JS = "assets/picker.js"
+SUMMARY_JS = "assets/summary.js"  # The reviewer summary shown when a review ends.
 PICKER_TITLE = "Options for a new multi-model review: Reviewers with effort and fast mode for each, and review length."
 RUNS_HOME = Path(os.environ.get("MMR_RUNS_HOME", Path.home() / ".claude" / "multimodel-review"))
 
 MODELS = {"terra": "gpt-6.1-terra", "astra": "gpt-6.2-astra", "sol": "gpt-6.2-sol", "luna": "gpt-6-luna"}
 # Claude reviewers run as the multimodel-reviewer Agent with this model. "claude" is the Opus reviewer of older runs.
 AGENT_MODEL = {"opus": "opus", "fable": "fable", "sonnet": "sonnet", "haiku": "haiku", "claude": "opus"}
+# The model each Claude reviewer runs today, as the picker and the summary show it.
+CLAUDE_IDS = {"opus": "claude-opus-5-5", "fable": "claude-fable-5-2", "sonnet": "claude-sonnet-5-5",
+              "haiku": "claude-haiku-5-5", "claude": "claude-opus-5-5"}
 ALL_REVIEWERS = ["terra", "astra", "opus", "fable", "sol", "sonnet", "haiku", "luna"]  # Picker order.
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]  # Codex "ultra" delegates to subagents, which stay off.
 OLD_REVIEWERS = ["sol", "terra", "claude"]  # Runs from before Sol was dropped keep their panel.
@@ -537,43 +541,48 @@ def cmd_options(a):
     print(f'Init: --spec "{spec_text(reviewers, effort, fast, run_caps, limit)}"')
 
 
-def picker_url(js):
-    """The CDN address of picker.js at its last pushed commit, or why it has to be sent inline."""
+def asset_url(rel, js):
+    """The CDN address of a widget script at its last pushed commit, or why it has to be sent inline."""
+    name = Path(rel).name
     def git(*args):
         r = subprocess.run(["git", "-C", str(SKILL_DIR), *args], capture_output=True)
         return r.stdout if r.returncode == 0 else b""
 
-    sha = git("log", "-1", "--format=%H", "--", PICKER_JS).decode().strip()
+    sha = git("log", "-1", "--format=%H", "--", rel).decode().strip()
     if not sha:
-        return None, "picker.js isn't committed"
-    if git("show", f"{sha}:./{PICKER_JS}") != js:
-        return None, "picker.js has uncommitted changes"
+        return None, f"{name} isn't committed"
+    if git("show", f"{sha}:./{rel}") != js:
+        return None, f"{name} has uncommitted changes"
     if not git("branch", "-r", "--contains", sha).strip():
-        return None, "the latest picker.js commit isn't pushed"
+        return None, f"the latest {name} commit isn't pushed"
     m = re.search(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", git("remote", "get-url", "origin").decode().strip())
     if not m:
         return None, "origin isn't a GitHub repo"
-    path = git("rev-parse", "--show-prefix").decode().strip() + PICKER_JS
+    path = git("rev-parse", "--show-prefix").decode().strip() + rel
     return f"https://cdn.jsdelivr.net/gh/{m[1]}/{m[2]}@{sha}/{path}", None
 
 
+def widget_script(rel, what, mount, offline):
+    """(how it loads, the <script> for a widget): a small CDN loader with a pinned checksum, or the code inline."""
+    js = (SKILL_DIR / rel).read_bytes()
+    url, why = (None, "--offline") if offline else asset_url(rel, js)
+    if not url:
+        return f"Inline, because {why}", "<script>\n" + js.decode() + "</script>"
+    sri = "sha384-" + base64.b64encode(hashlib.sha384(js).digest()).decode()
+    return f"CDN, {url}", (
+        "<script>(function(){var s=document.createElement('script');"
+        f"s.src='{url}';s.integrity='{sri}';s.crossOrigin='anonymous';"
+        f"s.onerror=function(){{var m=document.getElementById('{mount}'),b=document.createElement('button');"
+        f"m.textContent=\"Couldn't load the {what}. \";b.textContent='Use offline {what} \\u2197';"
+        f"b.onclick=function(){{sendPrompt(\"The {what} didn't load. Show the offline {what}.\")}};"
+        "m.appendChild(b)};document.head.appendChild(s)})()</script>")
+
+
 def cmd_picker(a):
-    js = (SKILL_DIR / PICKER_JS).read_bytes()
-    url, why = (None, "--offline") if a.offline else picker_url(js)
+    how, body = widget_script(PICKER_JS, "picker", "mmr", a.offline)
     head = (f'<h2 class="sr-only">{PICKER_TITLE}</h2>\n'
             '<div id="mmr" style="padding:1rem 0;font-size:14px;color:var(--text-secondary)">Loading the picker</div>\n')
-    if url:
-        sri = "sha384-" + base64.b64encode(hashlib.sha384(js).digest()).decode()
-        print(f"Picker: CDN, {url}")
-        body = ("<script>(function(){var s=document.createElement('script');"
-                f"s.src='{url}';s.integrity='{sri}';s.crossOrigin='anonymous';"
-                "s.onerror=function(){var m=document.getElementById('mmr'),b=document.createElement('button');"
-                "m.textContent=\"Couldn't load the picker. \";b.textContent='Use offline picker \\u2197';"
-                "b.onclick=function(){sendPrompt(\"The picker didn't load. Show the offline picker.\")};"
-                "m.appendChild(b)};document.head.appendChild(s)})()</script>")
-    else:
-        print(f"Picker: Inline, because {why}")
-        body = "<script>\n" + js.decode() + "</script>"
+    print(f"Picker: {how}")
     print("Widget code:")
     print(head + body)
 
@@ -1595,7 +1604,7 @@ def reviewer_stats(run, s):
     stats = {}
     for who in panel(s):
         st = {"raised": 0, "p01": 0, "p2": 0, "accepted": 0, "rejected": 0, "unique": 0,
-              "unique_accepted_p01": 0, "clean_rounds": 0, "minutes": []}
+              "unique_accepted": 0, "unique_accepted_p01": 0, "clean_rounds": 0, "minutes": []}
         for n in range(1, s["rounds"] + 1):
             finals = [pd / f"{who}.final.md" for pd in pass_dirs(round_dir(run, n), who)]
             finals = [f for f in finals if f.exists()]
@@ -1617,11 +1626,60 @@ def reviewer_stats(run, s):
             st["accepted"] += f["status"] == "accepted"
             st["rejected"] += f["status"] == "rejected"
             st["unique"] += len(names) == 1
+            st["unique_accepted"] += len(names) == 1 and f["status"] == "accepted"
             st["unique_accepted_p01"] += (len(names) == 1 and f["status"] == "accepted"
                                           and f["sev"] in ("P0", "P1"))
         st["avg_minutes"] = sum(st["minutes"]) / len(st["minutes"]) if st["minutes"] else 0
         stats[who] = st
     return stats, findings
+
+
+def leader_by_rule(stats):
+    """Most accepted unique P0/P1, then most accepted, then fewest rejected, then fastest."""
+    return sorted(stats, key=lambda w: (-stats[w]["unique_accepted_p01"], -stats[w]["accepted"],
+                                        stats[w]["rejected"], stats[w]["avg_minutes"]))[0]
+
+
+def summary_data(run, s, winner=None):
+    """What the summary widget draws: one row per reviewer, the winner first, then by accepted findings."""
+    stats, findings = reviewer_stats(run, s)
+    accepted = sum(f["status"] == "accepted" for f in findings)
+    # With nothing accepted there is no winner to mark, unless the fixer names one.
+    winner = winner or (leader_by_rule(stats) if accepted else None)
+    rows = []
+    for who in sorted(stats, key=lambda w: (w != winner, -stats[w]["accepted"], -stats[w]["unique_accepted"],
+                                            stats[w]["rejected"], stats[w]["avg_minutes"])):
+        st = stats[who]
+        rows.append({
+            "id": who, "name": who.capitalize(), "model": MODELS.get(who) or CLAUDE_IDS[who],
+            "kind": "g" if who in MODELS else "c",
+            "effort": effort_for(s, who) + (", fast" if who in MODELS and is_fast(s, who) else ""),
+            "raised": st["raised"], "accepted": st["accepted"], "alone": st["unique_accepted"],
+            "rejected": st["rejected"], "p01": st["p01"], "p2": st["p2"], "clean": st["clean_rounds"],
+            "minutes": f"{st['avg_minutes']:.1f}" if st["minutes"] else "-", "winner": who == winner})
+    note = (f"{s['rounds']} round{'' if s['rounds'] == 1 else 's'}, "
+            f"{accepted} finding{'' if accepted == 1 else 's'} accepted")
+    return {"note": note, "winner": winner, "rows": rows}
+
+
+def cmd_summary(a):
+    """The reviewer summary every review ends with, as widget code, so each session shows the same visual."""
+    run, s = load(a.repo)
+    if a.winner and a.winner not in panel(s):
+        die(f"--winner takes one of this run's reviewers: {', '.join(panel(s))}")
+    data = summary_data(run, s, a.winner)
+    said = "; ".join(f"{r['name']} {r['accepted']} accepted of {r['raised']} raised, {r['alone']} alone"
+                     for r in data["rows"])
+    lead = f"{data['winner'].capitalize()} is the winner. " if data["winner"] else ""
+    how, body = widget_script(SUMMARY_JS, "summary", "mms", a.offline)
+    head = (f'<h2 class="sr-only">Review summary by reviewer, {data["note"]}. {lead}{said}.</h2>\n'
+            '<div id="mms" style="padding:1rem 0;font-size:14px;color:var(--text-secondary)">Loading the summary</div>\n'
+            "<script>window.MMR_SUMMARY=" + json.dumps(data).replace("</", "<\\/") + ";</script>\n")
+    print(f"Summary: {how}")
+    print("Winner: " + (f"{data['winner']} ({'chosen with --winner' if a.winner else 'by rule'})"
+                        if data["winner"] else "None, because no finding was accepted"))
+    print("Widget code:")
+    print(head + body)
 
 
 def sweep_lines(run, s):
@@ -1661,8 +1719,7 @@ def cmd_report(a):
     for who, st in stats.items():
         out.append(f"| {who} | {st['raised']} | {st['accepted']} | {st['rejected']} | {st['unique']} | "
                    f"{st['p01']} | {st['p2']} | {st['clean_rounds']} | {st['avg_minutes']:.1f} |")
-    leader = sorted(stats, key=lambda w: (-stats[w]["unique_accepted_p01"], -stats[w]["accepted"],
-                                          stats[w]["rejected"], stats[w]["avg_minutes"]))[0]
+    leader = leader_by_rule(stats)
     out += ["", f"Leader by rule (accepted unique P0/P1, then accepted, then fewest rejected): {leader}", ""]
     held = [f for f in findings if f["status"] == "open"]
     listed = [f for f in held if f.get("tag") == "late" and f["sev"] == "P1"] if s.get("final_check") else []
@@ -1813,6 +1870,10 @@ def main():
     c = sub.add_parser("options")
     c.add_argument("spec", nargs="?", default="")
     c.set_defaults(fn=cmd_options)
+    c = sub.add_parser("summary", help="The reviewer summary shown when a review ends, as widget code")
+    c.add_argument("--winner", help="The reviewer to mark as the winner, when the fixer overrules the rule")
+    c.add_argument("--offline", action="store_true", help="Send the summary inline instead of loading it from the CDN")
+    c.set_defaults(fn=cmd_summary)
     c = sub.add_parser("picker")
     c.add_argument("--offline", action="store_true", help="Send the picker inline instead of loading it from the CDN")
     c.set_defaults(fn=cmd_picker)

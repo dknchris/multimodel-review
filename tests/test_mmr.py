@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1008,6 +1009,12 @@ def picker_tests(tmp):
     check(start and (int(start[1]), int(start[2])) == (mod.CAPS["code"], mod.SPARE), "picker starts with Code 20, Spare 2")
     ranges = dict((m[0], (int(m[1]), int(m[2]))) for m in re.findall(r"\['(code|spare)','\w+','[^']+',(\d+),(\d+),", text))
     check(ranges == {"code": mod.CODE_RANGE, "spare": mod.SPARE_RANGE}, "picker steppers use the helper's ranges")
+    ids = dict(re.findall(r"\['(\w+)','\w+','([\w.-]+)','[gc]'", text))
+    check(ids == {**mod.MODELS, **{k: v for k, v in mod.CLAUDE_IDS.items() if k != "claude"}},
+          "picker and helper name the same model for each reviewer")
+    logos = re.findall(r"lg\('([^']+)'\)", text)
+    check(len(logos) == 2 and logos == re.findall(r"lg\('([^']+)'\)", (root / "assets" / "summary.js").read_text()),
+          "the summary uses the picker's two logos")
     presets = [int(c) for c in re.findall(r"\['(?:standard|long|max)','\w+',(\d+)\]", text)]
     check(len(presets) == 3 and all(mod.CODE_RANGE[0] <= c <= mod.CODE_RANGE[1] for c in presets),
           "picker presets are valid Code caps")
@@ -1236,6 +1243,35 @@ def main():
     check(code == 0 and "| terra |" in out and "| sol |" not in out and "Still bad" in out, "report")
     check("Caller guards it" not in out.split("## Disputed")[1].split("## Tests")[0], "single rejection not disputed")
     check("make test" in out and "git reset --soft" in out, "report has tests and squash")
+
+    # The reviewer summary every review ends with: the report's numbers as widget code, the winner first.
+    report = out
+    code, out = mmr("summary", "--offline")
+    data = json.loads(re.search(r"window\.MMR_SUMMARY=(.*?);</script>", out)[1])
+    by = {r["id"]: r for r in data["rows"]}
+    leader = re.search(r"Leader by rule \(.*\): (\w+)", report)[1]
+    widget = out.split("Widget code:\n", 1)[-1]
+    check(code == 0 and "Summary: Inline, because --offline" in out and f"Winner: {leader} (by rule)" in out
+          and widget.startswith('<h2 class="sr-only">Review summary by reviewer')
+          and (Path(MMR).parent.parent / "assets" / "summary.js").read_text() in widget,
+          "summary prints the widget code and the winner by rule")
+    check(data["rows"][0]["id"] == leader and [r["winner"] for r in data["rows"]] == [True, False],
+          "the summary lists the winner first")
+    for who in ("terra", "opus"):
+        cells = [c.strip() for c in re.search(rf"\| {who} \|.*", report)[0].split("|")]
+        check([str(by[who][k]) for k in ("raised", "accepted", "rejected")] == cells[2:5]
+              and by[who]["alone"] <= by[who]["accepted"], f"the summary's numbers for {who} match the report")
+    check((by["terra"]["kind"], by["terra"]["model"]) == ("g", "gpt-6.1-terra")
+          and (by["opus"]["kind"], by["opus"]["model"]) == ("c", "claude-opus-5-5"),
+          "each reviewer has its logo kind and model")
+    other = "opus" if leader == "terra" else "terra"
+    code, out = mmr("summary", "--offline", "--winner", other)
+    data = json.loads(re.search(r"window\.MMR_SUMMARY=(.*?);</script>", out)[1])
+    check(code == 0 and data["rows"][0]["id"] == other and data["rows"][0]["winner"]
+          and f"Winner: {other} (chosen with --winner)" in out, "--winner marks the fixer's own choice")
+    code, out = mmr("summary", "--winner", "sol")
+    check(code == 1 and "--winner takes one of this run's reviewers" in out, "--winner refuses another reviewer")
+    check("Summary: " in mmr("summary")[1], "summary runs without --offline")
     code, out = mmr("archive")
     check(code == 0 and "Archived" in out, "archive")
     state = json.loads((run_dir() / "run.json").read_text())
@@ -1243,6 +1279,11 @@ def main():
 
     # Second run: caps, crash, time cap, rerun limit, monitor.
     check(mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent))[0] == 0, "new run after finish")
+    code, out = mmr("summary", "--offline")
+    data = json.loads(re.search(r"window\.MMR_SUMMARY=(.*?);</script>", out)[1])
+    check(code == 0 and "Winner: None, because no finding was accepted" in out and data["winner"] is None
+          and [(r["raised"], r["winner"], r["minutes"]) for r in data["rows"]] == [(0, False, "-")] * 2,
+          "a run with nothing accepted has no winner")
     state = json.loads((run_dir() / "run.json").read_text())
     state.pop("reviewers")  # Sol's panel, for the two-Codex scenarios below.
     check(state["caps"]["code"] == 20 and state["max_rounds"] == 26, "new runs store Code 20 and limit 26")

@@ -6,6 +6,10 @@ A Claude Code skill that reviews the current branch with several models. Codex r
 
 `/multimodel-review pick` opens this picker, shown here with the defaults.
 
+![The reviewer summary a review ends with: One row per reviewer with its logo, a bar of the findings it raised, and how many were accepted, found alone and rejected, with the winner on top.](assets/summary.png)
+
+Every review ends with this summary of what each reviewer found, shown here for a sample run.
+
 ## Install
 
 ```bash
