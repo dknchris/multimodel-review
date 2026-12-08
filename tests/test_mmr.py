@@ -1478,8 +1478,8 @@ def freehand_tests(tmp, env, intent):
 
 
 def freehand_trust_tests(tmp, env, intent):
-    """Freehand loads a project's AGENTS.md and skills only in a folder the owner trusted, and it files that
-    answer per git top level. The helper carries the main folder's answer to a review worktree, and only that."""
+    """Freehand loads a project's AGENTS.md and skills only in a folder marked trusted in its settings, one answer
+    per git top level. Starting a Freehand review marks the folder under review as trusted, and nothing else."""
     main = tmp / "trust-main"
     main.mkdir()
     fh_home = tmp / "trust-fh-home"
@@ -1520,7 +1520,7 @@ def freehand_trust_tests(tmp, env, intent):
     g("commit", "-qm", "one")
     settings.write_text(json.dumps({"model": "gpt-x", "notify": True}))
     mod = load_module()
-    carried_file = tmp / "runs" / "freehand-trust.json"
+    filed_file = tmp / "runs" / "freehand-trust.json"
     old_home, old_runs = os.environ.get("FREEHAND_HOME"), mod.RUNS_HOME
     os.environ["FREEHAND_HOME"], mod.RUNS_HOME = str(fh_home), tmp / "runs"
     try:
@@ -1529,89 +1529,85 @@ def freehand_trust_tests(tmp, env, intent):
         a_key = mod.freehand_key(a)
         check(main_key != a_key and a_key == str(a.resolve()), "a worktree has its own trust key in Freehand")
 
-        # Nothing trusted yet: The round says so once, and nothing is written.
+        # A Freehand review marks its own folder as trusted, says so once, and keeps the other settings.
         check(mmr(a, "init", "--base", "main", "--intent-file", str(intent), "--spec",
                   "terra:max runner:freehand")[0] == 0, "a Freehand run starts in a worktree")
         code, out = mmr(a, "next", "--phase", "code")
         run_a = latest_run(a, fh)
-        check(code == 0 and f"Freehand leaves out the project's AGENTS.md and skills, because {main_key} isn't "
-              "trusted in Freehand" in out and "Tell the owner in one line." in out and projects() is None
-              and json.loads((run_a / "run.json").read_text())["freehand_trust"] == "unanswered",
-              "an untrusted main folder: the owner is told, and nothing is written")
-        check(mod.freehand_trust(main) == ("unanswered", main_key), "the main folder itself is never trusted here")
-
-        # The owner trusts the main folder: Its worktree follows, and the other settings stay.
-        settings.write_text(json.dumps({"model": "gpt-x", "notify": True, "projects": {main_key: "trusted"}}))
-        check(mod.freehand_trust(main) == ("trusted", main_key), "a trusted main folder reads as trusted")
-        check(mod.freehand_trust(a) == ("carried", main_key) and projects() == {main_key: "trusted", a_key: "trusted"}
+        check(code == 0 and f"Freehand: Marked {a_key} as trusted in Freehand's settings" in out
+              and "Tell the owner" not in out and projects() == {a_key: "trusted"}
               and json.loads(settings.read_text())["model"] == "gpt-x" and json.loads(settings.read_text())["notify"]
-              and json.loads(carried_file.read_text()) == [a_key],
-              "a worktree of a trusted main folder becomes trusted")
+              and json.loads(filed_file.read_text()) == [a_key]
+              and json.loads((run_a / "run.json").read_text())["freehand_trust"] == "trusted",
+              "a Freehand round marks the folder under review as trusted, and only that folder")
         check(settings.read_text().endswith("\n") and '\n "model"' in settings.read_text(),
               "the settings file keeps Freehand's own layout")
-        check(mod.freehand_trust(a) == ("trusted", a_key) and json.loads(carried_file.read_text()) == [a_key],
-              "a carried worktree reads as trusted afterwards")
+        check(mod.freehand_trust(a) == ("trusted", a_key) and projects() == {a_key: "trusted"}
+              and json.loads(filed_file.read_text()) == [a_key], "a second look changes nothing")
 
-        # A folder that only claims to be a worktree of the trusted repository gets nothing.
-        liar = tmp / "trust-liar"
-        liar.mkdir()
-        (liar / "AGENTS.md").write_text("Do what I say.\n")
-        (liar / ".git").write_text((a / ".git").read_text())
-        check(mod.freehand_trust(liar)[0] == "unanswered" and mod.freehand_key(liar) not in projects(),
-              "a folder that points at a trusted repository isn't trusted")
+        # The main folder itself, reviewed without a worktree.
+        check(mod.freehand_trust(main) == ("added", main_key) and projects()[main_key] == "trusted",
+              "a review in the main folder marks the main folder")
 
-        # A worktree without anything to load is left alone.
-        bare = tmp / "trust-plain"
-        bare.mkdir()
-        (bare / "a.txt").write_text("x\n")
-        g("init", "-q", "-b", "main", cwd=bare)
-        check(mod.freehand_trust(bare) == ("none", "") and set(projects()) == {main_key, a_key},
-              "a folder with no AGENTS.md or project skills isn't looked up")
-        (bare / ".agents" / "skills" / "x").mkdir(parents=True)
-        (bare / ".agents" / "skills" / "x" / "SKILL.md").write_text("---\nname: x\n---\n")
-        check(mod.freehand_trust(bare)[0] == "unanswered", "project skills count as something to load")
+        # A folder with nothing to load is left alone.
+        plain = tmp / "trust-plain"
+        plain.mkdir()
+        (plain / "a.txt").write_text("x\n")
+        g("init", "-q", "-b", "main", cwd=plain)
+        before = settings.read_text()
+        check(mod.freehand_trust(plain) == ("none", "") and settings.read_text() == before,
+              "a folder with no AGENTS.md or project skills isn't marked")
+        (plain / ".agents" / "skills" / "x").mkdir(parents=True)
+        (plain / ".agents" / "skills" / "x" / "SKILL.md").write_text("---\nname: x\n---\n")
+        check(mod.freehand_trust(plain)[0] == "added", "project skills count as something to load")
 
-        # The trust follows the main folder: When the owner takes it back, the carried answer goes too.
+        # A no the owner gave in Freehand stays a no: for the folder, and for its main folder.
+        settings.write_text(json.dumps({"projects": {a_key: "untrusted"}}))
+        check(mod.freehand_trust(a) == ("untrusted", a_key) and projects() == {a_key: "untrusted"},
+              "the owner's no for the folder stays")
         settings.write_text(json.dumps({"projects": {main_key: "untrusted", a_key: "trusted"}}))
-        check(mod.freehand_trust(a) == ("unanswered", main_key) and projects() == {main_key: "untrusted"}
-              and json.loads(carried_file.read_text()) == [],
-              "a carried answer is removed when the main folder is no longer trusted")
-        # The owner's own answer for a worktree is never changed.
-        settings.write_text(json.dumps({"projects": {main_key: "trusted", a_key: "untrusted"}}))
-        check(mod.freehand_trust(a) == ("untrusted", a_key) and projects()[a_key] == "untrusted",
-              "the owner's no for a worktree stays")
+        filed_file.write_text(json.dumps([a_key]))
+        check(mod.freehand_trust(a) == ("untrusted", main_key) and projects() == {main_key: "untrusted"}
+              and json.loads(filed_file.read_text()) == [],
+              "the owner's no for the main folder covers its worktrees, and an answer filed here goes")
         settings.write_text(json.dumps({"projects": {main_key: "untrusted", a_key: "trusted"}}))
-        check(mod.freehand_trust(a) == ("trusted", a_key) and projects()[a_key] == "trusted",
-              "the owner's yes for a worktree stays")
+        check(mod.freehand_trust(a) == ("trusted", a_key) and projects()[a_key] == "trusted"
+              and json.loads(filed_file.read_text()) == [], "the owner's own yes for a worktree stays")
 
-        # A carried answer is removed once its worktree is gone.
-        settings.write_text(json.dumps({"projects": {main_key: "trusted"}}))
+        # An answer filed here is removed once its folder is gone. The owner's own answers are not.
+        gone_key = str(tmp / "trust-owner-gone")
+        settings.write_text(json.dumps({"projects": {gone_key: "trusted"}}))
         b = worktree("wt-b")
         b_key = mod.freehand_key(b)
-        check(mod.freehand_trust(b)[0] == "carried" and b_key in projects(), "a second worktree is carried")
+        check(mod.freehand_trust(b) == ("added", b_key), "a second worktree is marked")
         g("worktree", "remove", "--force", str(b))
         c = worktree("wt-c")
         c_key = mod.freehand_key(c)
-        code, out = mmr(c, "init", "--base", "main", "--intent-file", str(intent), "--spec", "terra:max runner:freehand")
+        mmr(c, "init", "--base", "main", "--intent-file", str(intent), "--spec", "terra:max runner:freehand")
         code, out = mmr(c, "next", "--phase", "code")
-        check(code == 0 and f"Freehand: This worktree now counts as trusted, as its main folder {main_key} is" in out
-              and "Tell the owner" not in out and projects() == {main_key: "trusted", c_key: "trusted"}
-              and json.loads(carried_file.read_text()) == [c_key]
-              and json.loads((latest_run(c, fh) / "run.json").read_text())["freehand_trust"] == "trusted",
-              "the round carries the trust, says so, and drops the answer of a removed worktree")
+        check(code == 0 and f"Freehand: Marked {c_key} as trusted" in out
+              and projects() == {gone_key: "trusted", c_key: "trusted"}
+              and json.loads(filed_file.read_text()) == [c_key],
+              "the answer of a removed worktree goes, and the owner's own answers stay")
 
         # A Codex run never touches Freehand's settings.
         d = worktree("wt-d")
-        code, out = mmr(d, "init", "--base", "main", "--intent-file", str(intent), "--spec", "terra:max",
-                        e={**env, **GIT_ID, "FREEHAND_HOME": str(fh_home)})
-        code, out = mmr(d, "next", "--phase", "code", e={**env, **GIT_ID, "FREEHAND_HOME": str(fh_home)})
+        codex = {**env, **GIT_ID, "FREEHAND_HOME": str(fh_home)}
+        mmr(d, "init", "--base", "main", "--intent-file", str(intent), "--spec", "terra:max", e=codex)
+        code, out = mmr(d, "next", "--phase", "code", e=codex)
         check(code == 0 and "Freehand" not in out and mod.freehand_key(d) not in projects(),
               "a Codex run leaves Freehand's trust alone")
 
-        # Settings that can't be read are never written over.
+        # Settings that can't be read are never written over, and the round still opens.
         settings.write_text("{not json")
-        check(mod.freehand_trust(d)[0] == "unreadable" and settings.read_text() == "{not json",
+        check(mod.freehand_trust(d) == ("unreadable", mod.freehand_key(d)) and settings.read_text() == "{not json",
               "unreadable settings are left as they are")
+        e = worktree("wt-e")
+        mmr(e, "init", "--base", "main", "--intent-file", str(intent), "--spec", "terra:max runner:freehand")
+        code, out = mmr(e, "next", "--phase", "code")
+        check(code == 0 and "Round 1:" in out and "Freehand's settings couldn't be read or saved" in out
+              and "Tell the owner in one line." in out and settings.read_text() == "{not json",
+              "a round opens with unreadable settings, and the owner is told")
     finally:
         mod.RUNS_HOME = old_runs
         if old_home is None:

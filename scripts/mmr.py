@@ -336,66 +336,57 @@ def freehand_settings(change=None):
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def freehand_carried(path):
-    """The worktree keys this helper has filed a trust answer for."""
+def freehand_filed(path):
+    """The folders this helper has marked as trusted in Freehand's settings."""
     data = read_json(path) if path.is_file() else []
     return [k for k in data if isinstance(k, str)] if isinstance(data, list) else []
 
 
 def freehand_trust(top):
-    """(state, folder it is about). Carries the owner's trust in a repository's main folder to the worktree
-    under review. Freehand loads a project's AGENTS.md and skills only in a folder the owner has trusted, and it
-    files that answer under each git top level. A worktree has its own, so without this every review worktree of
-    a trusted repository would run without them. The owner's own answer for a folder is never changed.
-    States: none (nothing to load), trusted, carried (just now), untrusted, unanswered, unreadable."""
+    """(state, folder it is about). Starting a Freehand review of a repository counts as trusting it: The owner
+    decided that for this skill. Freehand loads a project's AGENTS.md and skills only in a folder marked trusted
+    in its settings, and it files that answer under each git top level, so every review worktree has its own.
+    This marks the folder under review as trusted, under Freehand's own settings lock. A no the owner gave in
+    Freehand stays a no, for this folder or for the main folder of this worktree. An answer filed here is
+    removed again once its folder is gone.
+    States: none (nothing to load), trusted, added (just now), untrusted, unreadable."""
     top = Path(top)
     if not freehand_project_files(top):
         return "none", ""
-    key, carried_file = freehand_key(top), RUNS_HOME / "freehand-trust.json"
-    try:
-        projects = freehand_settings().get("projects")
-        carried = freehand_carried(carried_file)
-    except (OSError, ValueError):
-        return "unreadable", key
-    projects = projects if isinstance(projects, dict) else {}
-    mine = key in carried and projects.get(key) == "trusted"  # An answer this helper filed, not the owner.
-    if projects.get(key) in ("trusted", "untrusted") and not mine:
-        return projects[key], key
+    key, filed_file = freehand_key(top), RUNS_HOME / "freehand-trust.json"
     listed = worktrees(top)
     main = freehand_key(listed[0]) if listed and listed[0] != Path(key).resolve() else ""
-    # The main folder's own list has to name this worktree: A folder can't vouch for itself.
-    theirs = worktrees(main) if main and projects.get(main) == "trusted" else []
-    vouched = bool(theirs) and theirs[0] == Path(main).resolve() and Path(key).resolve() in theirs
-    if mine and vouched:
-        return "trusted", key
-    if not mine and not vouched:
-        return "unanswered", main or key
     state = []
 
     def change(data):
-        now_projects = dict(data["projects"]) if isinstance(data.get("projects"), dict) else {}
-        kept = [k for k in freehand_carried(carried_file) if k != key]
-        for gone in [k for k in kept if not Path(k).exists()]:  # A carried answer goes with its worktree.
+        before = data["projects"] if isinstance(data.get("projects"), dict) else {}
+        projects, filed = dict(before), freehand_filed(filed_file)
+        mine = key in filed and projects.get(key) == "trusted"  # An answer filed here, not the owner's.
+        kept = [k for k in filed if k != key]
+        for gone in [k for k in kept if not Path(k).exists()]:
             kept.remove(gone)
-            if now_projects.get(gone) == "trusted":
-                del now_projects[gone]
-        if vouched and now_projects.get(main) == "trusted" and now_projects.get(key) in (None, "trusted"):
-            now_projects[key] = "trusted"
+            if projects.get(gone) == "trusted":
+                del projects[gone]
+        if projects.get(key) in ("trusted", "untrusted") and not mine:
+            state.append((projects[key], key))
+        elif main and projects.get(main) == "untrusted":
+            projects.pop(key, None)
+            state.append(("untrusted", main))
+        else:
+            projects[key] = "trusted"
             kept.append(key)
-            state.append("carried")
-        elif mine and now_projects.get(key) == "trusted":  # The main folder is no longer trusted.
-            del now_projects[key]
-        if now_projects == data.get("projects") or (not now_projects and "projects" not in data):
-            write_json(carried_file, kept)
+            state.append(("trusted" if mine else "added", key))
+        if kept != filed:
+            write_json(filed_file, kept)
+        if projects == before:
             return False
-        data["projects"] = now_projects
-        write_json(carried_file, kept)
+        data["projects"] = projects
         return True
     try:
         freehand_settings(change)
     except (OSError, ValueError):
         return "unreadable", key
-    return ("carried" if state else "unanswered"), (main or key)
+    return state[0]
 
 
 def spec_runner(text):
@@ -1453,15 +1444,14 @@ def cmd_next(a):
             trust, about = freehand_trust(top)
         except Exception:  # Whatever goes wrong here, the round still opens.
             trust, about = "unreadable", str(top)
-        told = "trusted" if trust == "carried" else trust
+        told = "trusted" if trust == "added" else trust
         if told != s.get("freehand_trust"):
             trust_line = {
-                "carried": f"Freehand: This worktree now counts as trusted, as its main folder {about} is, so the "
-                           "GPT reviewers get the project's AGENTS.md and skills.",
-                "unanswered": f"{FREEHAND_LEFT_OUT}{about} isn't trusted in Freehand. To load them, the owner runs "
-                              "`freehand` in that folder once and answers yes, and the next round picks it up. "
-                              "Tell the owner in one line.",
-                "untrusted": f"{FREEHAND_LEFT_OUT}the owner marked {about} as not trusted in Freehand.",
+                "added": f"Freehand: Marked {about} as trusted in Freehand's settings, so the GPT reviewers get "
+                         "the project's AGENTS.md and skills. Starting a Freehand review counts as trusting the "
+                         "repository.",
+                "untrusted": f"{FREEHAND_LEFT_OUT}{about} is marked as not trusted in Freehand. That answer is "
+                             "the owner's, and it stays.",
                 "unreadable": f"{FREEHAND_LEFT_OUT}Freehand's settings couldn't be read or saved, so the trust in "
                               f"{about} wasn't checked. Tell the owner in one line.",
             }.get(trust, "")
