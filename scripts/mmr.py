@@ -245,8 +245,9 @@ def is_fast(s, who):
 
 
 def runner(s):
-    """The CLI that runs a run's GPT reviewers. Runs saved before Freehand was an option used Codex."""
-    return s.get("runner", "codex")
+    """The CLI that runs a run's GPT reviewers. Runs saved before Freehand was an option used Codex. A run
+    that started without GPT reviewers has none yet: `replace` picks it when the first one joins."""
+    return s.get("runner") or "codex"
 
 
 def freehand_bin():
@@ -315,7 +316,7 @@ def settings_line(s):
     return (f"Settings: Reviewers {', '.join(names)}; round limit {max_rounds(s)} "
             f"(Code {c['code']}, Docs {c['docs']}, Final {c['final']}" + (f", Spare {spare})" if spare >= 0 else ")")
             + (f"; GPT reviewers run on {RUNNER_NAME[runner(s)]}"
-               if "runner" in s and any(r in MODELS for r in panel(s)) else ""))
+               if s.get("runner") and any(r in MODELS for r in panel(s)) else ""))
 
 
 def write_json(path, data):
@@ -831,7 +832,7 @@ def cmd_init(a):
     intent = Path(a.intent_file).read_text().strip() if a.intent_file else ""
     if not intent:
         die("Intent is required, so reviewers can tell what counts as wrong behavior.")
-    if run_on != "freehand" and not shutil.which(CODEX):
+    if run_on == "codex" and not shutil.which(CODEX):
         die("Codex CLI not found.")
     flagged = [] if a.allow_flagged else flagged_paths(top, dirty)
     if flagged:
@@ -874,7 +875,7 @@ def cmd_init(a):
     save(run, {
         "repo": str(top), "branch": branch, "base": base, "base_commit": merge_base,
         "reviewers": reviewers, "fast": fast, "effort": effort, "max_rounds": rounds, "caps": run_caps,
-        "runner": run_on or "codex", "start_head": head, "started_at": now(), "rounds": 0,
+        "runner": run_on, "start_head": head, "started_at": now(), "rounds": 0,
         "created_branch": created, "snapshot_commit": snapshot, "left_out": left_out,
         "slices": {"over": SLICE_OVER, "max": SLICE_MAX, "in_slice": True},
         "full_sweeps": min(FULL_SWEEPS, run_caps["code"]),
@@ -2034,13 +2035,16 @@ def cmd_replace(a):
     at = panel(s).index(old) + 1 if old in panel(s) else len(panel(s))
     s["reviewers"] = panel(s)[:at] + [new] + panel(s)[at:]
     s.setdefault("effort", {})[new] = effort[new]
+    note = ""
+    if new in MODELS and "runner" in s and not s["runner"]:
+        s["runner"], note = resolve_runner(None)  # The run's first GPT reviewer.
     if isinstance(s.get("fast"), list) and new in fast:
         s["fast"].append(new)
     if rd and part_names(rd):
         assign[new] = [pd.name for pd in todo]
         write_json(rd / "round.json", {**meta, "assign": assign})
     save(run, s)
-    print(f"{new} takes {old}'s place. The report says so.\n" + settings_line(s))
+    print(f"{new} takes {old}'s place. The report says so.\n" + settings_line(s) + ("\n" + note if note else ""))
     if not todo:
         return
     if new in MODELS:

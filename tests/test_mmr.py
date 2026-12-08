@@ -1458,6 +1458,16 @@ def freehand_tests(tmp, env, intent):
           and "(gpt()?' runner:'+RN:'')" in js and "RN=FH?'freehand':'codex'" in js,
           "the picker offers the helper's runners, Freehand first, and sends the one picked")
 
+    # A run that starts with Claude reviewers only picks its runner when the first GPT reviewer joins.
+    check(mmr("init", "--new", "--base", "main", "--intent-file", str(intent), "--spec", "opus fable")[0] == 0,
+          "a Claude-only run starts")
+    claude_run = latest_run(repo, fh)
+    check(json.loads((claude_run / "run.json").read_text())["runner"] is None, "it has no runner yet")
+    code, out = mmr("replace", "--reviewer", "fable", "--with", "terra", "--reason", "The owner wants a GPT reviewer")
+    check(code == 0 and "GPT reviewers run on Freehand" in out
+          and json.loads((claude_run / "run.json").read_text())["runner"] == "freehand",
+          "the first GPT reviewer to join gets the default runner")
+
     # A run saved before the runner option runs on Codex.
     check(mod.runner({}) == "codex" and "GPT reviewers" not in mod.settings_line(
         {"reviewers": ["terra"], "effort": {"terra": "max"}, "fast": [], "caps": mod.CAPS, "max_rounds": 26}),
