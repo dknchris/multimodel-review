@@ -1432,6 +1432,9 @@ def main():
     check("danger" not in flags and "workspace-write" not in flags, "no write access flags")
     check("service_tier" not in flags, "fast mode is off by default")
     check("web search" in (rd(1) / "prompt.md").read_text(), "prompt has the web rule")
+    check('cite the code that lets it happen, as file:line' in prompt and '"reachability unverified"' in prompt,
+          "prompt asks for the entry point of a scenario finding")
+    check("## Project constraints" not in prompt, "no constraints section without a constraints doc")
     check(mmr("barrier")[0] == 1, "barrier blocks on malformed")
     modes.write_text("finding")
     check(mmr("codex", "--reviewer", "terra")[0] == 0, "rerun passes")
