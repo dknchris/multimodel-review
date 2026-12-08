@@ -18,6 +18,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows: Freehand takes no lock there either.
+    fcntl = None
+
 SKILL_DIR = Path(__file__).resolve().parent.parent
 RULES_FILE = SKILL_DIR / "assets" / "reviewer-rules.md"
 PICKER_JS = "assets/picker.js"
@@ -274,6 +279,117 @@ def freehand_state():
     if "Provider of new sessions: openai-responses" not in r.stdout:
         return False, "Freehand's provider for new sessions isn't openai-responses"
     return True, ""
+
+
+def freehand_home():
+    return Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+
+
+def freehand_key(folder):
+    """The path Freehand files a trust answer under: The folder's git top level, or the folder itself."""
+    folder = Path(folder).resolve()
+    try:
+        r = subprocess.run(["git", *FREEHAND_GIT, "rev-parse", "--show-toplevel"], cwd=folder, capture_output=True,
+                           text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return str(folder)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else str(folder)
+
+
+def worktrees(folder):
+    """The working trees git lists from a folder, resolved, the main one first."""
+    out = git(folder, *FREEHAND_GIT, "worktree", "list", "--porcelain", check=False, timeout=30)
+    return [Path(line[9:]).resolve() for line in out.splitlines() if line.startswith("worktree ")]
+
+
+def freehand_project_files(top):
+    """Whether the folder has what Freehand loads only in a trusted folder: AGENTS.md, CLAUDE.md or project skills."""
+    return (any((top / name).is_file() for name in ("AGENTS.md", "CLAUDE.md"))
+            or any(True for d in FREEHAND_SKILL_DIRS for _ in (top / d).glob("*/SKILL.md")))
+
+
+def freehand_settings(change=None):
+    """Freehand's settings. With `change`, it runs on them under Freehand's own settings lock, and they are
+    saved when it returns True. Raises OSError or ValueError when the file can't be used."""
+    home = freehand_home()
+    path = home / "config.json"
+
+    def read():
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if not isinstance(data, dict):
+            raise ValueError("config.json isn't a JSON object")
+        return data
+    if not change:
+        return read()
+    with open(home / "config.lock", "a+") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            data = read()
+            if change(data):
+                tmp = home / f".config.json.{os.getpid()}.mmr.tmp"
+                tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+                os.replace(tmp, path)
+            return data
+        finally:
+            if fcntl:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def freehand_trust(top):
+    """(state, folder it is about). Carries the owner's trust in a repository's main folder to the worktree
+    under review. Freehand loads a project's AGENTS.md and skills only in a folder the owner has trusted, and it
+    files that answer under each git top level. A worktree has its own, so without this every review worktree of
+    a trusted repository would run without them. The owner's own answer for a folder is never changed.
+    States: none (nothing to load), trusted, carried (just now), untrusted, unanswered, unreadable."""
+    top = Path(top)
+    if not freehand_project_files(top):
+        return "none", ""
+    key, carried_file = freehand_key(top), RUNS_HOME / "freehand-trust.json"
+    try:
+        projects = freehand_settings().get("projects")
+        carried = read_json(carried_file) if carried_file.is_file() else []
+    except (OSError, ValueError):
+        return "unreadable", key
+    projects = projects if isinstance(projects, dict) else {}
+    mine = key in carried and projects.get(key) == "trusted"  # An answer this helper filed, not the owner.
+    if projects.get(key) in ("trusted", "untrusted") and not mine:
+        return projects[key], key
+    listed = worktrees(top)
+    main = freehand_key(listed[0]) if listed and listed[0] != Path(key).resolve() else ""
+    # The main folder's own list has to name this worktree: A folder can't vouch for itself.
+    theirs = worktrees(main) if main and projects.get(main) == "trusted" else []
+    vouched = bool(theirs) and theirs[0] == Path(main).resolve() and Path(key).resolve() in theirs
+    if mine and vouched:
+        return "trusted", key
+    if not mine and not vouched:
+        return "unanswered", main or key
+    state = []
+
+    def change(data):
+        now_projects = dict(data["projects"]) if isinstance(data.get("projects"), dict) else {}
+        kept = [k for k in (read_json(carried_file) if carried_file.is_file() else []) if k != key]
+        for gone in [k for k in kept if not Path(k).exists()]:  # A carried answer goes with its worktree.
+            kept.remove(gone)
+            if now_projects.get(gone) == "trusted":
+                del now_projects[gone]
+        if vouched and now_projects.get(main) == "trusted" and now_projects.get(key) in (None, "trusted"):
+            now_projects[key] = "trusted"
+            kept.append(key)
+            state.append("carried")
+        elif mine and now_projects.get(key) == "trusted":  # The main folder is no longer trusted.
+            del now_projects[key]
+        if now_projects == data.get("projects") or (not now_projects and "projects" not in data):
+            write_json(carried_file, kept)
+            return False
+        data["projects"] = now_projects
+        write_json(carried_file, kept)
+        return True
+    try:
+        freehand_settings(change)
+    except (OSError, ValueError):
+        return "unreadable", key
+    return ("carried" if state else "unanswered"), (main or key)
 
 
 def spec_runner(text):
@@ -1325,6 +1441,22 @@ def cmd_next(a):
     s["open_round"] = n
     if phase in phases and phases[phase] == "pending":
         phases[phase] = "open"
+    trust_line = ""
+    if runner(s) == "freehand" and any(r in MODELS for r in panel(s)):
+        trust, about = freehand_trust(top)
+        told = "trusted" if trust == "carried" else trust
+        if told != s.get("freehand_trust"):
+            trust_line = {
+                "carried": f"Freehand: This worktree now counts as trusted, as its main folder {about} is, so the "
+                           "GPT reviewers get the project's AGENTS.md and skills.",
+                "unanswered": f"{FREEHAND_LEFT_OUT}{about} isn't trusted in Freehand. To load them, the owner runs "
+                              "`freehand` in that folder once and answers yes, and the next round picks it up. "
+                              "Tell the owner in one line.",
+                "untrusted": f"{FREEHAND_LEFT_OUT}the owner marked {about} as not trusted in Freehand.",
+                "unreadable": f"{FREEHAND_LEFT_OUT}Freehand's settings couldn't be read or saved, so the trust in "
+                              f"{about} wasn't checked. Tell the owner in one line.",
+            }.get(trust, "")
+        s["freehand_trust"] = told
     save(run, s)
     print(f"Round {n}: {phase} phase round {pr}, {scope} range {start[:12]}..{head[:12]}"
           + (f". {why}." if why else ""))
@@ -1339,6 +1471,8 @@ def cmd_next(a):
         print(f"Project constraints: {', '.join(constraints)}. The prompt tells the reviewers to read "
               f"{'them' if len(constraints) > 1 else 'it'}. Read {'them' if len(constraints) > 1 else 'it'} "
               "before triage (Fixer rules).")
+    if trust_line:
+        print(trust_line)
     if n >= max_rounds(s) or (phase in caps(s) and pr >= phase_cap(s, phase)
                               and not (phase == "docs" and docs_extra_fits(s, n))):
         print("Last allowed round: " + (
@@ -1470,6 +1604,10 @@ FREEHAND_READ_ONLY = ("This review is read-only, and nothing on this machine enf
                       "access to it. Don't create, change, move or delete any file, in the repository or anywhere "
                       "else. Don't commit or change git state. Run only commands that read.\n\n")
 FREEHAND_OK = ("done", "replied")
+# Freehand runs git this way in a folder nobody has trusted yet, so a repository's own config runs nothing.
+FREEHAND_GIT = ("-c", "core.fsmonitor=false")
+FREEHAND_SKILL_DIRS = (".agents/skills", ".freehand/skills")
+FREEHAND_LEFT_OUT = "Freehand leaves out the project's AGENTS.md and skills, because "
 
 
 def freehand_events(log):
