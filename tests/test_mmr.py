@@ -1446,8 +1446,19 @@ def freehand_tests(tmp, env, intent):
     check(code == 0 and "Archived 0 of 0 Codex chats." in out and "5 Freehand sessions stay in Freehand's own "
           "session list." in out, "archive leaves Freehand sessions alone")
 
-    # A run saved before the runner option runs on Codex.
+    # The picker offers the runner only where Freehand can run.
+    js = (Path(MMR).parent.parent / "assets" / "picker.js").read_text()
+    check('data-freehand="1"' in mmr("picker", "--offline")[1] and "data-freehand" not in
+          mmr("picker", "--offline", e=env)[1].split("<script>")[0], "the picker is told when Freehand is ready")
+    mode.write_text("signedout")
+    check("data-freehand" not in mmr("picker", "--offline")[1].split("<script>")[0], "signed out: no runner row")
+    mode.write_text("clean")
     mod = load_module()
+    check(re.findall(r"\['(\w+)','\w+','[^']+'\]", js.split("var RU=")[1].split(";")[0]) == list(mod.RUNNERS)
+          and "(gpt()?' runner:'+RN:'')" in js and "RN=FH?'freehand':'codex'" in js,
+          "the picker offers the helper's runners, Freehand first, and sends the one picked")
+
+    # A run saved before the runner option runs on Codex.
     check(mod.runner({}) == "codex" and "GPT reviewers" not in mod.settings_line(
         {"reviewers": ["terra"], "effort": {"terra": "max"}, "fast": [], "caps": mod.CAPS, "max_rounds": 26}),
         "a run without a runner is a Codex run")
@@ -1552,7 +1563,7 @@ def picker_tests(tmp):
 
     def picker(folder, *args):
         r = subprocess.run([sys.executable, str(folder / "scripts" / "mmr.py"), "picker", *args],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=60, env={**os.environ, "MMR_FREEHAND_BIN": ""})
         return r.returncode, r.stdout
 
     skill = tmp / "picker-skill"

@@ -22,7 +22,8 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 RULES_FILE = SKILL_DIR / "assets" / "reviewer-rules.md"
 PICKER_JS = "assets/picker.js"
 SUMMARY_JS = "assets/summary.js"  # The reviewer summary shown when a review ends.
-PICKER_TITLE = "Options for a new multi-model review: Reviewers with effort and fast mode for each, and review length."
+PICKER_TITLE = ("Options for a new multi-model review: Reviewers with effort and fast mode for each, the runner of "
+                "the GPT reviewers where Freehand is available, and review length.")
 RUNS_HOME = Path(os.environ.get("MMR_RUNS_HOME", Path.home() / ".claude" / "multimodel-review"))
 
 MODELS = {"terra": "gpt-6.1-terra", "astra": "gpt-6.2-astra", "sol": "gpt-6.2-sol", "luna": "gpt-6-luna"}
@@ -763,8 +764,11 @@ def widget_script(rel, what, mount, offline):
 
 def cmd_picker(a):
     how, body = widget_script(PICKER_JS, "picker", "mmr", a.offline)
+    # The picker offers the runner only where Freehand can run. Elsewhere it looks as it always did.
+    mark = ' data-freehand="1"' if freehand_state()[0] else ""
     head = (f'<h2 class="sr-only">{PICKER_TITLE}</h2>\n'
-            '<div id="mmr" style="padding:1rem 0;font-size:14px;color:var(--text-secondary)">Loading the picker</div>\n')
+            f'<div id="mmr"{mark} style="padding:1rem 0;font-size:14px;color:var(--text-secondary)">'
+            'Loading the picker</div>\n')
     print(f"Picker: {how}")
     print("Widget code:")
     print(head + body)

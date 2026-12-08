@@ -8,6 +8,7 @@ Then screenshot the page 712 px wide at 2x; the page's title holds its height, a
 The theme values stand in for the Claude app's light theme, which supplies them to the real widgets.
 """
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -46,8 +47,10 @@ def main():
     if len(sys.argv) != 3 or sys.argv[1] not in ("picker", "summary"):
         sys.exit(__doc__)
     if sys.argv[1] == "picker":
+        # The README shows the picker as it looks without Freehand, whatever this machine has.
         text = subprocess.run([sys.executable, str(SKILL / "scripts" / "mmr.py"), "picker", "--offline"],
-                              capture_output=True, text=True, timeout=60, check=True).stdout
+                              capture_output=True, text=True, timeout=60, check=True,
+                              env={**os.environ, "MMR_FREEHAND_BIN": ""}).stdout
         widget = text.split("Widget code:\n", 1)[1]
     else:
         widget = ('<div id="mms"></div>\n<script>window.MMR_SUMMARY=' + json.dumps(SAMPLE) + ";</script>\n<script>\n"
