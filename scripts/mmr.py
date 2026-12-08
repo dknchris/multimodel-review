@@ -336,6 +336,12 @@ def freehand_settings(change=None):
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def freehand_carried(path):
+    """The worktree keys this helper has filed a trust answer for."""
+    data = read_json(path) if path.is_file() else []
+    return [k for k in data if isinstance(k, str)] if isinstance(data, list) else []
+
+
 def freehand_trust(top):
     """(state, folder it is about). Carries the owner's trust in a repository's main folder to the worktree
     under review. Freehand loads a project's AGENTS.md and skills only in a folder the owner has trusted, and it
@@ -348,7 +354,7 @@ def freehand_trust(top):
     key, carried_file = freehand_key(top), RUNS_HOME / "freehand-trust.json"
     try:
         projects = freehand_settings().get("projects")
-        carried = read_json(carried_file) if carried_file.is_file() else []
+        carried = freehand_carried(carried_file)
     except (OSError, ValueError):
         return "unreadable", key
     projects = projects if isinstance(projects, dict) else {}
@@ -368,7 +374,7 @@ def freehand_trust(top):
 
     def change(data):
         now_projects = dict(data["projects"]) if isinstance(data.get("projects"), dict) else {}
-        kept = [k for k in (read_json(carried_file) if carried_file.is_file() else []) if k != key]
+        kept = [k for k in freehand_carried(carried_file) if k != key]
         for gone in [k for k in kept if not Path(k).exists()]:  # A carried answer goes with its worktree.
             kept.remove(gone)
             if now_projects.get(gone) == "trusted":
@@ -1443,7 +1449,10 @@ def cmd_next(a):
         phases[phase] = "open"
     trust_line = ""
     if runner(s) == "freehand" and any(r in MODELS for r in panel(s)):
-        trust, about = freehand_trust(top)
+        try:
+            trust, about = freehand_trust(top)
+        except Exception:  # Whatever goes wrong here, the round still opens.
+            trust, about = "unreadable", str(top)
         told = "trusted" if trust == "carried" else trust
         if told != s.get("freehand_trust"):
             trust_line = {
