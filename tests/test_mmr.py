@@ -898,7 +898,7 @@ def status_tests(tmp, env, intent):
           and "on the same speed tier as before" in skill, "a rerun or retry keeps the speed tier the owner chose")
     check(all(word in skill for word in ("`garbled`", "--after-garbled", "mmr drop --reviewer",
                                          "mmr replace --reviewer", "start nothing more",
-                                         "retries a garbled Codex pass twice by itself")),
+                                         "retries a garbled GPT pass twice by itself")),
           "the skill retries a garbled answer twice, then stops and asks the owner how to go on")
     check(all(word in skill for word in ("`Task names`", "`Terra: Code round 3`", "`, rerun`",
                                          "`Tests: Round <N> fix`", "`Tests: Full suite`")),
@@ -2175,7 +2175,7 @@ def main():
     code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", "--spec", "astra:high sol:fast")
     check(code == 0 and "Reviewers astra (high, standard), sol (max, fast); round limit 26" in out, "init takes --spec")
     code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new", "--spec", "opus:fast")
-    check(code == 1 and "Codex models only" in out, "init refuses a bad --spec")
+    check(code == 1 and "GPT models only" in out, "init refuses a bad --spec")
     mmr("stop", "--reason", "Next scenario.")
     code, out = mmr("init", "--reviewers", "terra,opus", "--base", "main", "--intent-file", str(intent), "--new")
     check(code == 0 and "Reviewers terra (max, standard), opus (xhigh); round limit 26" in out,

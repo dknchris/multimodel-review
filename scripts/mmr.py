@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""State, gates and Codex runner for the multimodel-review skill.
+"""State, gates, and the Codex and Freehand runners for the multimodel-review skill.
 
 All run state lives on disk under ~/.claude/multimodel-review/, outside every
 repo, so a compacted or restarted session can continue with `mmr.py status`.
@@ -79,7 +79,7 @@ OLD_HARD_STOP = 18
 SLICE_OVER = int(os.environ.get("MMR_SLICE_OVER", str(60 * 1024)))
 SLICE_MAX = int(os.environ.get("MMR_SLICE_MAX", str(40 * 1024)))
 CROSS = "cross"
-# In a split round, Codex reviewers take the slices and the cross-file pass, and each Claude reviewer
+# In a split round, GPT reviewers take the slices and the cross-file pass, and each Claude reviewer
 # takes one pass over the whole diff: A Claude pass costs about as much on a slice as on the whole
 # diff. MMR_CLAUDE_SLICES=1 gives every reviewer every slice again.
 WHOLE = "whole"
@@ -92,7 +92,7 @@ CLAUDE_SLICES = os.environ.get("MMR_CLAUDE_SLICES") == "1"
 FULL_SWEEPS = 4
 SWEEP_MIN_OLD = 2
 OLD_CODE = ("seen-in-full", "before-branch")
-# From this sweep on, only Codex reviewers sweep when the panel has one: After sweep 1, a Claude pass costs
+# From this sweep on, only GPT reviewers sweep when the panel has one: After sweep 1, a Claude pass costs
 # about $3.80 and found few bugs alone. Runs saved without "codex_sweeps_from" keep every reviewer.
 CODEX_SWEEPS_FROM = 2
 # How old a finding's code is, from git blame. Oldest first; "unknown" when blame can't place it.
@@ -688,14 +688,14 @@ def parse_spec(text):
         given = False
         for part in parts:
             if part == "fast" and who not in MODELS:
-                raise ValueError(f"{tok}: Fast mode is for Codex models only.")
+                raise ValueError(f"{tok}: Fast mode is for GPT models only.")
             if part == "fast" and who not in fast:
                 fast.append(who)
             elif part in EFFORTS and not given:
                 effort[who], given = part, True
             else:
                 raise ValueError(f"{tok}: Unknown or repeated option '{part}'. "
-                                 f"Effort is {', '.join(EFFORTS)}; Codex models also take fast.")
+                                 f"Effort is {', '.join(EFFORTS)}; GPT models also take fast.")
     if not reviewers:
         reviewers, effort, fast, _, _ = parse_spec(DEFAULT_SPEC)
     run_caps = {**CAPS, "code": size["code"]}
@@ -793,7 +793,7 @@ def init_flags(a):
     elif a.fast is not None:
         fast = list(dict.fromkeys(r.strip() for r in a.fast.split(",") if r.strip()))
         if set(fast) - set(codex):
-            die(f"--fast takes on, off, or a comma-separated list of this run's Codex reviewers: {', '.join(codex)}")
+            die(f"--fast takes on, off, or a comma-separated list of this run's GPT reviewers: {', '.join(codex)}")
     for item in filter(None, (i.strip() for i in (a.effort or "").split(","))):
         who, _, level = (part.strip() for part in item.partition("="))
         who = "opus" if who == "claude" else who
@@ -1632,7 +1632,7 @@ def cmd_claude_result(a):
     # A reviewer with a single pass in a split round (the whole-diff pass) needs no --slice.
     top_rd, mine = round_dir(run, n), pass_dirs(round_dir(run, n), who)
     if not mine:
-        die(f"{who} has no pass in this round: Only Codex reviewers review it.")
+        die(f"{who} has no pass in this round: Only GPT reviewers review it.")
     rd = part_dir(top_rd, a.slice or (mine[0].name if part_names(top_rd) and len(mine) == 1 else None))
     if part_names(top_rd) and rd not in mine:
         not_assigned(top_rd, who, rd)
@@ -2400,7 +2400,7 @@ def main():
     c.add_argument("--leave-out", action="append", default=[])
     c.add_argument("--allow-flagged", action="store_true")
     c.add_argument("--fast",
-                   help="Codex priority (fast) tier: on, off, or the Codex reviewers that run fast (terra,luna). "
+                   help="Priority (fast) tier: on, off, or the GPT reviewers that run fast (terra,luna). "
                         "Default: off")
     c.add_argument("--effort", help="Per-reviewer effort, such as terra=max,opus=high")
     c.add_argument("--reviewers", help="Comma-separated reviewers. Default: the default panel")
