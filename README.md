@@ -2,9 +2,9 @@
 
 A Claude Code skill that reviews the current branch with several models. GPT reviewers and fresh Claude reviewers read the same commit, and your Claude Code session is the only fixer. A run goes through Code, Cleanup, Docs and Final phases, with round caps, and ends with a report.
 
-![The options picker as it opens: Terra at max effort and Astra at xhigh, both at standard speed, with a Standard review length of Code 20, Docs 2, Final 2 and Spare 2.](assets/picker.png)
+![The options picker as it opens: Terra at max effort and Astra at xhigh, both at standard speed, run with Freehand, with a Standard review length of Code 20, Docs 2, Final 2 and Spare 2.](assets/picker.png)
 
-`/multimodel-review pick` opens this picker, shown here with the defaults.
+`/multimodel-review pick` opens this picker, shown here with the defaults. The "Run GPT reviewers with" row appears where Freehand is installed and signed in.
 
 ![The reviewer summary a review ends with: One row per reviewer with its logo, a bar of the findings it raised, and how many were accepted, found alone and rejected, with the winner on top.](assets/summary.png)
 
