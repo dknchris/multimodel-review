@@ -48,6 +48,55 @@ open(out, "w").write(answer)
 if mode == "late-crash":
     sys.exit(7)
 """
+FAKE_FREEHAND = r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+home = Path(os.environ["FAKE_FH_HOME"])
+mode = Path(os.environ["FAKE_FH_MODE"]).read_text().strip()
+args = sys.argv[1:]
+if args[:1] == ["status"]:
+    print("Not signed in." if mode == "signedout" else
+          "Signed in with ChatGPT as someone\nProvider of new sessions: openai-responses")
+    sys.exit(0)
+def emit(**e):
+    print(json.dumps(e), flush=True)
+if "--resume" in args:
+    sid = args[args.index("--resume") + 1]
+    d = home / "sessions" / sid
+    cfg = json.loads((d / "config.json").read_text())
+    (home / (cfg["model"] + ".seen.json")).write_text(json.dumps({
+        "tier": cfg.get("service_tier"), "summary": cfg.get("reasoning_summary"), "task": sys.stdin.read(),
+        "key": "OPENAI_API_KEY" in os.environ, "cwd": os.getcwd(), "args": args}))
+    emit(type="session", schema=1, id=sid, path=str(d), resumed=True)
+    emit(type="model_call", turn=2)
+    if mode == "limit":
+        emit(type="result", status="stopped_usage_limit", summary="Usage limit reached on your ChatGPT plan.")
+        sys.exit(1)
+    if mode == "context":
+        emit(type="result", status="context_full", summary="the context no longer fits the model's window")
+        sys.exit(0)
+    if mode == "edit":
+        Path("stray.txt").write_text("a reviewer wrote this\n")
+    answer = "[P1] a.txt:1 | Says two -> should say three | Change the word." if mode == "finding" else "NO BLOCKING ISSUES."
+    emit(type="text", delta="Looking at the diff first.")
+    emit(type="tool_start", name="bash", args={})
+    emit(type="tool_end", name="bash", result="")
+    emit(type="model_call", turn=3)
+    emit(type="text", delta=answer)
+    emit(type="result", status="replied", summary="" if mode == "nosummary" else answer, usage={"model_calls": 2})
+    sys.exit(0)
+model, effort = args[args.index("--model") + 1], args[args.index("--effort") + 1]
+(home / "sessions").mkdir(parents=True, exist_ok=True)
+sid = "s%d" % (len(list((home / "sessions").iterdir())) + 1)
+d = home / "sessions" / sid
+d.mkdir()
+(d / "config.json").write_text(json.dumps({
+    "auth": "api_key" if mode == "apikey" else "chatgpt", "model": model, "reasoning_effort": effort,
+    "service_tier": "default", "model_defaults": None}))
+emit(type="session", schema=1, id=sid, path=str(d), resumed=False)
+emit(type="text", delta="OK")
+emit(type="result", status="done", summary="OK")
+"""
 passed = 0
 
 
@@ -370,7 +419,7 @@ def slice_tests(tmp, env, intent):
           and "@@" in (rd / "cross" / "diff.patch").read_text()
           and "+src/app" not in (rd / "cross" / "diff.patch").read_text(), "the cross pass gets hunk headers only")
     check("They leave you every doubt that depends on another slice" in cross, "the cross pass takes the doubts")
-    check(all(f"Claude Agent opus {p}: model opus" in out for p in parts) and "Codex terra:" in out,
+    check(all(f"Claude Agent opus {p}: model opus" in out for p in parts) and "GPT terra:" in out,
           "next lists a Claude Agent per slice")
     modes.write_text("finding")
     code, out = mmr("codex", "--reviewer", "terra", "--slice", "s1")
@@ -1260,6 +1309,152 @@ def constraints_tests(tmp, env, intent):
           == ["docs/review-constraints.md"], "the round records the constraints doc")
 
 
+def freehand_tests(tmp, env, intent):
+    """GPT reviewers run through the Freehand CLI when it is installed and signed in with ChatGPT, or when the
+    owner names it. A fake Freehand stands in, so no test reaches the real one."""
+    repo = tmp / "freehand"
+    repo.mkdir()
+    home = tmp / "fh-home"
+    home.mkdir()
+    fake = tmp / "freehand-cli"
+    fake.write_text(FAKE_FREEHAND)
+    fake.chmod(0o755)
+    mode = tmp / "fh-mode"
+    mode.write_text("clean")
+    # No Codex CLI at all: A Freehand run doesn't need one.
+    fh = {**env, **GIT_ID, "MMR_FREEHAND_BIN": str(fake), "FAKE_FH_HOME": str(home), "FAKE_FH_MODE": str(mode),
+          "MMR_CODEX_BIN": str(tmp / "no-codex"), "OPENAI_API_KEY": "sk-not-for-freehand"}
+
+    def g(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.t", *args], cwd=repo, capture_output=True)
+
+    def mmr(*args, e=None):
+        r = subprocess.run([sys.executable, MMR, "--repo", str(repo), *args], capture_output=True,
+                           text=True, env=e or fh, timeout=90)
+        return r.returncode, r.stdout + r.stderr
+
+    def seen(model):
+        return json.loads((home / f"{model}.seen.json").read_text())
+
+    # The runner option, and the default.
+    code, out = mmr("options", "")
+    check(code == 0 and "; GPT reviewers run on Freehand" in out
+          and 'Init: --spec "terra:max astra:xhigh code:20 spare:2 runner:freehand"' in out,
+          "Freehand is the default when it is installed and signed in")
+    code, out = mmr("options", "terra runner:codex")
+    check(code == 0 and "GPT reviewers run on Codex" in out and "runner:codex" in out, "runner:codex is kept")
+    check(mmr("options", "terra runner:fast")[0] == 1 and "Use runner:freehand or runner:codex" in
+          mmr("options", "terra runner:fast")[1], "an unknown runner is refused")
+    code, out = mmr("options", "opus fable")
+    check(code == 0 and "GPT reviewers" not in out and "runner:" not in out, "a Claude-only panel has no runner")
+    mode.write_text("signedout")
+    code, out = mmr("options", "")
+    check(code == 0 and "GPT reviewers run on Codex" in out and "Runner: Codex, because Freehand isn't signed in "
+          "with ChatGPT. Tell the owner in one line." in out, "signed out: Codex, and the owner is told")
+    code, out = mmr("options", "runner:freehand")
+    check(code == 1 and "runner:freehand can't run: Freehand isn't signed in with ChatGPT" in out
+          and "Don't switch to Codex or to an API key on your own" in out, "a named Freehand that isn't ready is refused")
+    code, out = mmr("options", "", e=env)
+    check(code == 0 and "GPT reviewers run on Codex" in out and "Runner:" not in out,
+          "no Freehand on the machine: Codex, with nothing to tell")
+    code, out = mmr("options", "runner:freehand", e=env)
+    check(code == 1 and "Freehand isn't installed" in out, "a named Freehand that isn't installed is refused")
+    mode.write_text("clean")
+
+    (repo / "a.txt").write_text("one\n")
+    g("init", "-q", "-b", "main")
+    g("add", "-A")
+    g("commit", "-qm", "one")
+    g("checkout", "-qb", "feature")
+    (repo / "a.txt").write_text("two\n")
+    g("commit", "-qam", "two")
+    code, out = mmr("init", "--base", "main", "--intent-file", str(intent), "--spec",
+                    "terra:max:fast astra:xhigh code:20 spare:2 runner:freehand")
+    check(code == 0 and "GPT reviewers run on Freehand" in out, "a Freehand run starts without the Codex CLI")
+    run = latest_run(repo, fh)
+    check(json.loads((run / "run.json").read_text())["runner"] == "freehand", "the run records its runner")
+    check(mmr("next", "--phase", "code")[0] == 0, "Freehand round 1 opens")
+    rd = run / "rounds" / "01"
+
+    # A pass that can't start, and one on the wrong sign-in.
+    mode.write_text("signedout")
+    code, out = mmr("gpt", "--reviewer", "terra")
+    check(code == 4 and "terra didn't start: Freehand isn't signed in with ChatGPT" in out
+          and not list(rd.glob("terra.a*.meta.json")), "signed out mid-run: nothing starts and no attempt is used")
+    code, out = mmr("runner", "freehand", "--reason", "x")
+    check(code == 1 and "already run on Freehand" in out, "the runner command refuses the runner in use")
+    mode.write_text("apikey")
+    code, out = mmr("gpt", "--reviewer", "terra")
+    check(code == 4 and "terra attempt 1: crash" in out and "with sign-in 'api_key'" in out
+          and "the review prompt wasn't sent" in out and not (home / "gpt-6.1-terra.seen.json").exists(),
+          "a session on an API key never gets the review prompt")
+
+    # A fast pass: The session asks for the priority tier and reasoning summaries before the prompt goes in.
+    mode.write_text("nosummary")
+    code, out = mmr("gpt", "--reviewer", "terra")
+    meta = json.loads((rd / "terra.a2.meta.json").read_text())
+    got = seen("gpt-6.1-terra")
+    check(code == 0 and "terra attempt 2: ok" in out and meta["runner"] == "freehand" and meta["session_id"] == "s2"
+          and meta["service_tier"] == "priority" and "thread_id" not in meta, "a Freehand pass is recorded as one")
+    check(got["tier"] == "priority" and got["summary"] == "auto", "fast mode sets the session's tier before the prompt")
+    check(got["task"].startswith("This review is read-only") and "# Multi-model review round" in got["task"]
+          and "Make a.txt say two." in got["task"], "the prompt goes in with the read-only reminder")
+    check(got["key"] is False and Path(got["cwd"]).resolve() == repo.resolve()
+          and "--model" not in got["args"] and "--effort" not in got["args"],
+          "no API key reaches Freehand, it runs in the repo, and the resume names no model or effort")
+    check((rd / "terra.final.md").read_text().strip() == "NO BLOCKING ISSUES.",
+          "an empty summary falls back to the text after the last model call")
+
+    # A usage limit, an answer that isn't one, then a pass that edits the repo.
+    mode.write_text("limit")
+    code, out = mmr("gpt", "--reviewer", "astra")
+    check(code == 1 and "astra attempt 1: limit" in out and "Freehand said: Usage limit reached on your ChatGPT plan."
+          in out, "a Freehand usage limit is a limit, not a crash")
+    check(seen("gpt-6.2-astra")["tier"] == "default", "a standard reviewer keeps the session's own tier")
+    mode.write_text("context")
+    code, out = mmr("codex", "--reviewer", "astra")
+    check(code == 1 and "astra attempt 2: crash" in out and "Freehand said: context_full: the context no longer fits"
+          in out and not (rd / "astra.final.md").exists(), "a run that ends without a reply leaves no answer")
+    mode.write_text("edit")
+    code, out = mmr("gpt", "--reviewer", "astra")
+    check(code == 0 and "astra attempt 3: ok" in out, "astra answers on the third attempt")
+    code, out = mmr("barrier")
+    check(code == 7 and "The repository changed while reviewers with full access ran" in out
+          and "Changed or new: stray.txt." in out and "Barrier passed" not in out,
+          "the barrier stops when a Freehand reviewer left a file behind")
+    check(mmr("barrier", "--allow-changes")[0] == 0, "the owner can say the change is their own")
+    g("add", "-A")
+    g("commit", "-qm", "a reviewer committed")
+    code, out = mmr("barrier")
+    check(code == 7 and "HEAD moved from" in out, "a commit made during the round stops the barrier too")
+    g("reset", "-q", "--hard", "HEAD~1")
+    code, out = mmr("barrier")
+    check(code == 0 and "Barrier passed" in out, "the barrier passes once the repo is back")
+
+    # The owner moves the run to Codex, and the report says so.
+    check(mmr("replace", "--reviewer", "astra", "--with", "sol runner:codex", "--reason", "x")[0] == 1,
+          "replace takes no runner")
+    code, out = mmr("runner", "codex", "--reason", "Freehand kept failing")
+    check(code == 1 and "Codex CLI not found" in out, "a move to Codex needs the Codex CLI")
+    code, out = mmr("runner", "codex", "--reason", "Freehand kept failing", e={**fh, "MMR_CODEX_BIN": env["MMR_CODEX_BIN"]})
+    check(code == 0 and "GPT reviewers run on Codex from now on" in out
+          and json.loads((run / "run.json").read_text())["runner"] == "codex", "the owner can move the run to Codex")
+    report = mmr("report")[1]
+    check("## Runner changes\n\n- Round 1: GPT reviewers moved from Freehand to Codex. Freehand kept failing" in report
+          and "GPT reviewers run on Codex" in report, "the report lists the runner change")
+    code, out = mmr("archive")
+    check(code == 0 and "Archived 0 of 0 Codex chats." in out and "5 Freehand sessions stay in Freehand's own "
+          "session list." in out, "archive leaves Freehand sessions alone")
+
+    # A run saved before the runner option runs on Codex.
+    mod = load_module()
+    check(mod.runner({}) == "codex" and "GPT reviewers" not in mod.settings_line(
+        {"reviewers": ["terra"], "effort": {"terra": "max"}, "fast": [], "caps": mod.CAPS, "max_rounds": 26}),
+        "a run without a runner is a Codex run")
+    check(mod.spec_runner("terra:max runner:codex, astra Runner:Freehand.") == "freehand"
+          and mod.spec_runner("terra astra") is None, "the last runner typed wins")
+
+
 def legacy_findings_tests(tmp, env, intent):
     """A findings.tsv saved before the age column gains it at the next close; old rows read as undated."""
     repo = tmp / "legacy"
@@ -1408,7 +1603,9 @@ def main():
     modes = tmp / "modes"
     modes.write_text("")
     env = {**os.environ, "MMR_CODEX_BIN": str(fake), "FAKE_MODE_FILE": str(modes),
-           "MMR_TICK_SECONDS": "1", "MMR_QUIET_SECONDS": "2", "MMR_RUNS_HOME": str(tmp / "runs")}
+           "MMR_TICK_SECONDS": "1", "MMR_QUIET_SECONDS": "2", "MMR_RUNS_HOME": str(tmp / "runs"),
+           # No test reaches the Freehand CLI of this machine: The runner tests name a fake one.
+           "MMR_FREEHAND_BIN": str(tmp / "no-freehand")}
 
     def sh(*cmd):
         subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
@@ -1451,6 +1648,7 @@ def main():
     review_fix_tests(tmp, env, intent)
     fix_chain_tests(tmp, env, intent)
     constraints_tests(tmp, env, intent)
+    freehand_tests(tmp, env, intent)
     legacy_findings_tests(tmp, env, intent)
 
     sh("git", "init", "-q", "-b", "main")
@@ -1690,7 +1888,7 @@ def main():
     for attempt in (1, 2, 3):
         check(f"attempt {attempt}: limit" in mmr("codex", "--reviewer", "terra")[1], f"limit {attempt}")
     code, out = mmr("codex", "--reviewer", "terra")
-    check(code == 4 and "hit the Codex usage limit 3 times" in out and "Tell the owner when the limit resets" in out,
+    check(code == 4 and "hit its usage limit 3 times" in out and "Tell the owner when the limit resets" in out,
           "a pass isn't rerun after three usage limits")
 
     # A model that glitches into noise is retried twice by the helper itself, on the same tier.
@@ -1758,7 +1956,7 @@ def main():
         code, out = mmr("replace", "--reviewer", "terra", "--with", bad, "--reason", "Garbled")
         check(code == 1 and why in out, f"replace refuses: {bad}")
     code, out = mmr("replace", "--reviewer", "terra", "--with", "sol:high", "--reason", "Garbled")
-    check(code == 0 and "sol takes terra's place" in out and "Start it now: `mmr.py codex --reviewer sol`" in out
+    check(code == 0 and "sol takes terra's place" in out and "Start it now: `mmr.py gpt --reviewer sol`" in out
           and "sol (high, standard)" in out, "replace puts another model in and says how to start it")
     code, out = mmr("codex", "--reviewer", "sol")
     check(code == 0 and "sol attempt 1: ok; 1 finding" in out, "the new reviewer takes the unanswered pass")
@@ -1947,7 +2145,7 @@ def main():
         code, out = mmr("options", spec)
         check(code == 1 and "Init:" not in out, f"options refused: {spec!r}")
     code, out = mmr("options", "terra:fast opus")
-    check('Init: --spec "terra:max:fast opus:xhigh code:20 spare:2"' in out, "options print the init spec")
+    check('Init: --spec "terra:max:fast opus:xhigh code:20 spare:2 runner:codex"' in out, "options print the init spec")
     code, out = mmr("options", "rounds:12")
     check(code == 1 and "code:<20-50>" in out, "rounds: points to code: and spare:")
     mmr("stop", "--reason", "Next scenario.")
