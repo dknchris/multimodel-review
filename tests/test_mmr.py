@@ -1227,7 +1227,7 @@ def fix_chain_tests(tmp, env, intent):
           in out and "rewrite that piece once instead of patching it, and write its decisions to "
           f"{run / 'decisions.md'} (Fixer rules)." in out and "Decisions:" not in out,
           "the 4th fix round names the chain and where the decisions go")
-    check("## Decisions for rewritten code" not in prompt and "check them against every case below" in prompt,
+    check("## Recorded decisions" not in prompt and "check them against every case below" in prompt,
           "no decisions are shown before they are written")
     check("## Fix chain" in prompt and "- R3-1 src/move.txt:1: Bug 3" in prompt and "- R5-1 src/move.txt:1: Bug 5"
           in prompt and "this replaces the P0-only limit outside the delta" in prompt,
@@ -1254,18 +1254,24 @@ def fix_chain_tests(tmp, env, intent):
     prompt = (run / "rounds" / "07" / "prompt.md").read_text()
     check(code == 0 and "Fix chain: Rounds 3-6" in out and "Its decisions are written down, so they decide what "
           "gets fixed now (Fixer rules)." in out and f"Decisions: {run / 'decisions.md'}. The prompt shows the "
-          "reviewers what the rewritten code handles and what it leaves out." in out
+          "reviewers what that code handles and what it leaves out." in out
           and "rewrite that piece once" not in out, "a longer chain points to the decisions, not to a second rewrite")
-    check("## Decisions for rewritten code" in prompt and "A case the record leaves out is a known gap" in prompt
+    check("## Recorded decisions" in prompt and "A case the record leaves out is a known gap" in prompt
           and "- A move during a sync: The base code has the same gap." in prompt
           and "Check the code against every case the record says it handles" in prompt
-          and "check them against the record under Decisions for rewritten code" in prompt
-          and prompt.index("## Fix chain") < prompt.index("## Decisions for rewritten code")
+          and "check them against every case below, except what the record under Recorded decisions leaves out" in prompt
+          and prompt.index("## Fix chain") < prompt.index("## Recorded decisions")
           < prompt.index("## Reviewer rules"), "the reviewers get the decisions, after the chain")
     check(len(json.loads((run / "rounds" / "07" / "round.json").read_text())["decisions"]) == 12,
           "the round records which decisions it showed")
     check(round_with_fix(7)[0] == 0, "a bug in the rewrite is fixed without a second record")
-    check(mmr("next", "--phase", "code")[0] == 0, "round 8 opens")
+    record = (run / "decisions.md").read_text()
+    (run / "decisions.md").write_text("src/sync.txt\nHandles:\n- A sync keeps its text.\n")
+    code, out = mmr("next", "--phase", "code")
+    check(code == 0 and "The decisions on record decide what gets fixed, but they don't name src/move.txt yet: If "
+          "this round accepts another P0/P1 there, add that code's decisions (Fixer rules)." in out,
+          "a record about other code leaves this chain's file to do")
+    (run / "decisions.md").write_text(record)
     modes.write_text("clean")
     mmr("codex", "--reviewer", "terra")
     (run / "rounds" / "08" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
@@ -1276,13 +1282,14 @@ def fix_chain_tests(tmp, env, intent):
     code, out = mmr("next", "--phase", "docs")
     prompt = (run / "rounds" / "09" / "prompt.md").read_text()
     check(code == 0 and "Decisions:" in out and "Fix chain" not in out and "## Fix chain" not in prompt
-          and "## Decisions for rewritten code" in prompt and "- A move keeps its text (test_move)." in prompt
+          and "## Recorded decisions" in prompt and "- A move keeps its text (test_move)." in prompt
           and "Report a doc or comment that disagrees with the record or with the code." in prompt
           and "Check the code against every case" not in prompt,
           "a Docs round shows the decisions without a chain, and asks only about docs")
     report = mmr("report")[1]
-    check("## Decisions for rewritten code\n\nThe fixer's record for code it rewrote during this review. What it "
-          "leaves out is a known gap.\n\nsrc/move.txt\n\nHandles:\n- A move keeps its text (test_move)." in report
+    check("## Recorded decisions\n\nThe fixer's record for code whose fixes kept drawing new findings: What "
+          "it leaves out is a known gap, and what it lists as disputed is the owner's to decide.\n\n"
+          "src/move.txt\n\nHandles:\n- A move keeps its text (test_move)." in report
           and "- A move during a sync: The base code has the same gap." in report,
           "the report shows the decisions, so the owner sees the known gaps")
     check("## Fix chains\n\n- Rounds 3-5 each accepted a P0/P1 in this review's own fixes, in src/move.txt. "
