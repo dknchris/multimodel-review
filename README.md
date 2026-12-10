@@ -117,6 +117,7 @@ Starting a Freehand review counts as trusting the repository.
 | A reviewer hits a usage limit | It doesn't count as a failed reviewer. The session tells you what the runner said, with the reset time when Codex gives one, and asks whether to wait or stop. |
 | You merge, rebase or reset during a review | The next round stops until you decide, so reviewers never read a range you didn't mean. |
 | A finding depends on what a user or caller can do | It must cite the code that allows it, such as a picker, a setting or a caller. Without that code the fixer treats it as unverified: It rejects the finding or asks you. |
+| Fixes to one piece of code keep drawing new P0 or P1 findings | After 3 such rounds in a row, the fixer rewrites that piece once and writes down its decisions: What the code handles, and what it leaves out and why. Later rounds hold to that record, and the report shows it. |
 
 ## Tell the reviewers about your project
 
