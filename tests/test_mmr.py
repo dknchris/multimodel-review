@@ -1236,14 +1236,19 @@ def fix_chain_tests(tmp, env, intent):
           "the round records the chain")
     # The chain's check round accepts another bug there: The rewrite is due, and close wants its decisions.
     code, out = round_with_fix(6)
-    check(code == 1 and "Round 6 accepts another P0/P1 in the fix chain's code (src/move.txt), so that code's "
-          "rewrite is due" in out and f"Write {run / 'decisions.md'} first" in out
-          and len(mmr_tsv(run / "rounds.tsv")) == 5, "a rewrite round doesn't close without its decisions")
+    refused = (f"Round 6 accepts another P0/P1 in the fix chain's code, in src/move.txt, and {run / 'decisions.md'} "
+               "doesn't name that file yet (Fixer rules).")
+    check(code == 1 and refused in out and len(mmr_tsv(run / "rounds.tsv")) == 5,
+          "a rewrite round doesn't close without its decisions")
     mod = load_module()
     check(mod.chain_round_files(run, [3, 4, 5]) == ["src/move.txt"] and mod.chain_round_files(run, [1, 2]) == [],
           "only the files of the chain's own findings count")
-    (run / "decisions.md").write_text("Handles:\n- A move keeps its text (test_move).\n\nLeaves out:\n"
-                                      "- A move during a sync: The base code has the same gap.\n")
+    (run / "decisions.md").write_text("src/sync.txt\nHandles:\n- A sync keeps its text.\n")
+    code, out = mmr("close", "--tests", "make test")
+    check(code == 1 and refused in out and mod.undecided(run, ["src/move.txt", "src/sync.txt"]) == ["src/move.txt"],
+          "a record about other code doesn't cover this file")
+    (run / "decisions.md").write_text("src/move.txt\n\nHandles:\n- A move keeps its text (test_move).\n\n"
+                                      "Leaves out:\n- A move during a sync: The base code has the same gap.\n")
     check(mmr("close", "--tests", "make test")[0] == 0, "with its decisions written, the rewrite round closes")
     code, out = mmr("next", "--phase", "code")
     prompt = (run / "rounds" / "07" / "prompt.md").read_text()
@@ -1253,6 +1258,7 @@ def fix_chain_tests(tmp, env, intent):
           and "rewrite that piece once" not in out, "a longer chain points to the decisions, not to a second rewrite")
     check("## Decisions for rewritten code" in prompt and "A case the record leaves out is a known gap" in prompt
           and "- A move during a sync: The base code has the same gap." in prompt
+          and "Check the code against every case the record says it handles" in prompt
           and "check them against the record under Decisions for rewritten code" in prompt
           and prompt.index("## Fix chain") < prompt.index("## Decisions for rewritten code")
           < prompt.index("## Reviewer rules"), "the reviewers get the decisions, after the chain")
@@ -1270,11 +1276,13 @@ def fix_chain_tests(tmp, env, intent):
     code, out = mmr("next", "--phase", "docs")
     prompt = (run / "rounds" / "09" / "prompt.md").read_text()
     check(code == 0 and "Decisions:" in out and "Fix chain" not in out and "## Fix chain" not in prompt
-          and "## Decisions for rewritten code" in prompt and "- A move keeps its text (test_move)." in prompt,
-          "a Docs round shows the decisions without a chain")
+          and "## Decisions for rewritten code" in prompt and "- A move keeps its text (test_move)." in prompt
+          and "Report a doc or comment that disagrees with the record or with the code." in prompt
+          and "Check the code against every case" not in prompt,
+          "a Docs round shows the decisions without a chain, and asks only about docs")
     report = mmr("report")[1]
     check("## Decisions for rewritten code\n\nThe fixer's record for code it rewrote during this review. What it "
-          "leaves out is a known gap.\n\nHandles:\n- A move keeps its text (test_move)." in report
+          "leaves out is a known gap.\n\nsrc/move.txt\n\nHandles:\n- A move keeps its text (test_move)." in report
           and "- A move during a sync: The base code has the same gap." in report,
           "the report shows the decisions, so the owner sees the known gaps")
     check("## Fix chains\n\n- Rounds 3-5 each accepted a P0/P1 in this review's own fixes, in src/move.txt. "
