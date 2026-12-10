@@ -864,6 +864,8 @@ def status_tests(tmp, env, intent):
     for n, text in ((2, "four"), (3, "five"), (4, "six"), (5, "seven"), (6, "eight"), (7, "nine"), (8, "ten"),
                     (9, "eleven")):
         check(mmr("next", "--phase", "code")[0] == 0, f"status round {n}")
+        if n == 6:  # Rounds 3-5 are a fix chain, so this round's fix needs its decisions written down.
+            (run / "decisions.md").write_text("Handles: a.txt holds one word.\n")
         code, out = round_(n, text)
         check(code == 0, f"status round {n} closes")
         outs.append(out)
@@ -1222,24 +1224,59 @@ def fix_chain_tests(tmp, env, intent):
     code, out = mmr("next", "--phase", "code")
     prompt = (run / "rounds" / "06" / "prompt.md").read_text()
     check(code == 0 and "Fix chain: Rounds 3-5 each accepted a P0/P1 in this review's own fixes, in src/move.txt"
-          in out and "rewrite that piece once instead of patching it" in out, "the 4th fix round names the chain")
+          in out and "rewrite that piece once instead of patching it, and write its decisions to "
+          f"{run / 'decisions.md'} (Fixer rules)." in out and "Decisions:" not in out,
+          "the 4th fix round names the chain and where the decisions go")
+    check("## Decisions for rewritten code" not in prompt and "check them against every case below" in prompt,
+          "no decisions are shown before they are written")
     check("## Fix chain" in prompt and "- R3-1 src/move.txt:1: Bug 3" in prompt and "- R5-1 src/move.txt:1: Bug 5"
           in prompt and "this replaces the P0-only limit outside the delta" in prompt,
           "the reviewers get every case of the chain, and the wider check overrides the delta limit")
     check(json.loads((run / "rounds" / "06" / "round.json").read_text())["chain"] == [3, 4, 5],
           "the round records the chain")
-    check(round_with_fix(6)[0] == 0, "the chain's check round finds another bug")
+    # The chain's check round accepts another bug there: The rewrite is due, and close wants its decisions.
+    code, out = round_with_fix(6)
+    check(code == 1 and "Round 6 accepts another P0/P1 in the fix chain's code (src/move.txt), so that code's "
+          "rewrite is due" in out and f"Write {run / 'decisions.md'} first" in out
+          and len(mmr_tsv(run / "rounds.tsv")) == 5, "a rewrite round doesn't close without its decisions")
+    mod = load_module()
+    check(mod.chain_round_files(run, [3, 4, 5]) == ["src/move.txt"] and mod.chain_round_files(run, [1, 2]) == [],
+          "only the files of the chain's own findings count")
+    (run / "decisions.md").write_text("Handles:\n- A move keeps its text (test_move).\n\nLeaves out:\n"
+                                      "- A move during a sync: The base code has the same gap.\n")
+    check(mmr("close", "--tests", "make test")[0] == 0, "with its decisions written, the rewrite round closes")
     code, out = mmr("next", "--phase", "code")
-    check(code == 0 and "Fix chain: Rounds 3-6" in out and "If you rewrote that piece in round 6, fix what's left "
-          "the usual way. If not, the rewrite rule still applies" in out, "a longer chain asks for no second rewrite")
-    check(round_with_fix(7)[0] == 0, "the rewrite has a bug too")
+    prompt = (run / "rounds" / "07" / "prompt.md").read_text()
+    check(code == 0 and "Fix chain: Rounds 3-6" in out and "Its decisions are written down, so they decide what "
+          "gets fixed now (Fixer rules)." in out and f"Decisions: {run / 'decisions.md'}. The prompt shows the "
+          "reviewers what the rewritten code handles and what it leaves out." in out
+          and "rewrite that piece once" not in out, "a longer chain points to the decisions, not to a second rewrite")
+    check("## Decisions for rewritten code" in prompt and "A case the record leaves out is a known gap" in prompt
+          and "- A move during a sync: The base code has the same gap." in prompt
+          and "check them against the record under Decisions for rewritten code" in prompt
+          and prompt.index("## Fix chain") < prompt.index("## Decisions for rewritten code")
+          < prompt.index("## Reviewer rules"), "the reviewers get the decisions, after the chain")
+    check(len(json.loads((run / "rounds" / "07" / "round.json").read_text())["decisions"]) == 12,
+          "the round records which decisions it showed")
+    check(round_with_fix(7)[0] == 0, "a bug in the rewrite is fixed without a second record")
     check(mmr("next", "--phase", "code")[0] == 0, "round 8 opens")
     modes.write_text("clean")
     mmr("codex", "--reviewer", "terra")
     (run / "rounds" / "08" / "opus.answer.md").write_text("NO BLOCKING ISSUES.")
     mmr("claude-result", "--seconds", "1")
     check("Code converged" in mmr("close")[1], "chain run converges")
+    # The decisions go with the code into every later phase.
+    (run / "cleanup.md").write_text("Nothing to clean up.\n")
+    code, out = mmr("next", "--phase", "docs")
+    prompt = (run / "rounds" / "09" / "prompt.md").read_text()
+    check(code == 0 and "Decisions:" in out and "Fix chain" not in out and "## Fix chain" not in prompt
+          and "## Decisions for rewritten code" in prompt and "- A move keeps its text (test_move)." in prompt,
+          "a Docs round shows the decisions without a chain")
     report = mmr("report")[1]
+    check("## Decisions for rewritten code\n\nThe fixer's record for code it rewrote during this review. What it "
+          "leaves out is a known gap.\n\nHandles:\n- A move keeps its text (test_move)." in report
+          and "- A move during a sync: The base code has the same gap." in report,
+          "the report shows the decisions, so the owner sees the known gaps")
     check("## Fix chains\n\n- Rounds 3-5 each accepted a P0/P1 in this review's own fixes, in src/move.txt. "
           "Round 6 had the reviewers check that whole piece, and accepted 1 more such P0/P1. The chain went on "
           "to round 7.\n" in report,
